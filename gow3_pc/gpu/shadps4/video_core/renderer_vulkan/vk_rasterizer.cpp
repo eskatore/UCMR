@@ -3815,6 +3815,21 @@ void Rasterizer::NoteEffectDispatch(const Shader::Info& cs, u32 groups) {
     }
 }
 
+std::array<char, 56> Rasterizer::DispatchLabel(u64 shader, u32 groups_x, u32 groups_y,
+                                               u32 groups_z) const {
+    std::array<char, 56> label{};
+    if (!host_markers_enabled) {
+        return label;
+    }
+    if (groups_x == 0) { // an indirect dispatch: the counts are in a buffer
+        fmt::format_to_n(label.data(), label.size() - 1, "cs {:016x} indirect", shader);
+    } else {
+        fmt::format_to_n(label.data(), label.size() - 1, "cs {:016x} {}x{}x{}", shader, groups_x,
+                         groups_y, groups_z);
+    }
+    return label;
+}
+
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (BarrierStatsEnabled()) {
         g_barrier_stats_shader = pipeline->GetStage(Shader::SwStage::Compute).pgm_hash;
@@ -3955,6 +3970,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
                                    peek.slot, cloth_dispatch, 0);
     }
     const bool full_barrier = FullBarriersEnabled();
+    // GOW3_VK_MARKERS=1: each dispatch carries its shader and its workgroup counts as a debug
+    // label, so a GPU trace (Instruments on a Mac, RenderDoc) names the dispatch it shows.
+    const auto label = DispatchLabel(cs.pgm_hash, groups_x, dim_y, dim_z);
     const bool bound = skip_rebind && handle == bound_compute_pipeline &&
                        serial_before_bind == bound_compute_serial &&
                        scheduler.RecordSerial() == serial_after_bind &&
@@ -3968,7 +3986,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             if (!bound) {
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
             }
+            if (label[0]) {
+                cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = label.data()});
+            }
             cmdbuf.dispatch(groups_x, dim_y, dim_z);
+            if (label[0]) {
+                cmdbuf.endDebugUtilsLabelEXT();
+            }
             if (full_barrier) {
                 RecordFullBarrier(cmdbuf);
             }
@@ -4072,12 +4096,20 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
                                    peek.slot, cloth_dispatch, 0);
     }
     const bool full_barrier = FullBarriersEnabled();
+    const auto label =
+        DispatchLabel(pipeline->GetStage(Shader::SwStage::Compute).pgm_hash, 0, 0, 0);
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (full_barrier) {
             RecordFullBarrier(cmdbuf);
         }
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, handle);
+        if (label[0]) {
+            cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = label.data()});
+        }
         cmdbuf.dispatchIndirect(args, args_offset);
+        if (label[0]) {
+            cmdbuf.endDebugUtilsLabelEXT();
+        }
         if (full_barrier) {
             RecordFullBarrier(cmdbuf);
         }

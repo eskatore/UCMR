@@ -372,6 +372,8 @@ private:
     /// triangles' indices and sets index_bind to them. Returns the number of indices to draw, 0
     /// when there is nothing to draw (no whole quad, or index data outside the game's memory).
     u32 ResolveQuadListIndices(bool is_indexed, u32 index_offset);
+    /// The debug label of a dispatch ("cs <shader> XxYxZ"); empty unless GOW3_VK_MARKERS=1.
+    std::array<char, 56> DispatchLabel(u64 shader, u32 groups_x, u32 groups_y, u32 groups_z) const;
     void EmitIndexBuffer();
 
     void ResetBindings(bool is_compute);
