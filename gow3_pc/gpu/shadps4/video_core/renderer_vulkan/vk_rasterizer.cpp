@@ -37,6 +37,7 @@
 #include "video_core/texture_cache/depth_plane_rules.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_quad_list.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "gow3_threads.h"
@@ -2502,6 +2503,40 @@ void Rasterizer::PrintPipeStats() {
     last_busy = busy;
 }
 
+/// gow3 12 Dec 2026: whether this draw's quad list is drawn as a triangle list (vk_quad_list.h):
+/// the pipeline cache chose the triangle list topology for it.
+static bool QuadListAsTriangles(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs) {
+    return regs.primitive_type == AmdGpu::PrimitiveType::QuadList &&
+           pipeline->GetGraphicsKey().prim_type == AmdGpu::PrimitiveType::TriangleList;
+}
+
+bool Rasterizer::DrawWithoutEffect(const GraphicsPipeline* pipeline) const {
+    // GOW3_SKIP_EMPTY_DRAWS=0: such draws are recorded as before.
+    static const bool enabled = [] {
+        const char* env = std::getenv("GOW3_SKIP_EMPTY_DRAWS");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled || db_desc.first || scheduler.OcclusionQueryActive()) {
+        return false;
+    }
+    for (s32 cb = 0; cb < std::bit_width(pipeline->GetGraphicsKey().mrt_mask); ++cb) {
+        if (cb_descs[cb].first) {
+            return false;
+        }
+    }
+    for (const auto* stage : pipeline->GetStages()) {
+        if (!stage) {
+            continue;
+        }
+        const auto written = [](const auto& resource) { return resource.is_written; };
+        if (std::ranges::any_of(stage->buffers, written) ||
+            std::ranges::any_of(stage->images, written)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Rasterizer::FilterDrawPasses() const {
     // FilterDraw's checks without its side effects: false when it would skip the draw or run
     // a pass of its own (fast clear elimination, resolve, depth/stencil copy).
@@ -2922,10 +2957,31 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                          cb_descs[0].first, db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
+    // gow3 12 Dec 2026 (Mac performance): a draw that can change nothing is not recorded. Four
+    // times a frame Uncharted 3 draws a full-target quad with its empty depth-only shader, depth
+    // and stencil off and no color target (the console's own upkeep of a depth surface; three of
+    // them on the 2048x2048 shadow map layers). Recorded, each was a render pass without any
+    // attachment that ended the pass before it and rasterized up to 4.2 megapixels into nothing:
+    // about 1.8 ms each on an Apple M5 Pro (Eska's Metal trace).
+    if (DrawWithoutEffect(pipeline)) {
+        Gow3Stats::draws_without_effect.fetch_add(1, std::memory_order_relaxed);
+        bind_prepared = nullptr;
+        return;
+    }
+    const auto drawn_type = pipeline->GetGraphicsKey().prim_type;
+    if (drawn_type == AmdGpu::PrimitiveType::QuadList ||
+        drawn_type == AmdGpu::PrimitiveType::RectList ||
+        drawn_type == AmdGpu::PrimitiveType::PatchPrimitive) {
+        Gow3Stats::tessellated_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+    // gow3 12 Dec 2026: a quad list drawn as a triangle list draws the triangles' indices
+    // (vk_quad_list.h) in place of the game's own index buffer.
+    const bool quad_triangles = QuadListAsTriangles(pipeline, regs);
     const PreparedDraw* draw_prepared = bind_prepared;
     // gow3: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
-    draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed && !quad_triangles, true,
+                   false};
     const bool bound = BindResources(pipeline);
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
@@ -2950,16 +3006,23 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                                  u64(bound.size) | u64(bound.is_written) << 63);
         }
     }
+    // The triangles' indices are written before the pass begins (reserving their memory may wait
+    // for the GPU).
+    const u32 triangle_indices = quad_triangles ? ResolveQuadListIndices(is_indexed, index_offset) : 0;
+    if (quad_triangles && !triangle_indices) {
+        ResetBindings(false); // as after a recorded draw
+        return;
+    }
     const auto state = BeginRendering(pipeline);
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
-        if (is_indexed) {
+        if (is_indexed && !quad_triangles) {
             ResolveIndexBuffer(index_offset);
         }
     }
     EmitVertexBuffers();
-    if (is_indexed) {
+    if (is_indexed || quad_triangles) {
         EmitIndexBuffer();
     }
 
@@ -3138,9 +3201,15 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const u32 num_instances = regs.num_instances.NumInstances();
     const u32 first_vertex = vertex_offset;
     const u32 first_instance = instance_offset;
+    if (quad_triangles) {
+        Gow3Stats::quad_lists_as_triangles.fetch_add(1, std::memory_order_relaxed);
+    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const auto draw = [&] {
-            if (is_indexed) {
+            if (quad_triangles) {
+                cmdbuf.drawIndexed(triangle_indices, num_instances, 0, s32(first_vertex),
+                                   first_instance);
+            } else if (is_indexed) {
                 cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
                                    first_instance);
             } else {
@@ -3224,13 +3293,16 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             std::snprintf(clip_note, sizeof(clip_note),
                           "\n  clip vs %08x: prim %u clip_disable %u/%u space %u zclip near/far off %u%u "
                           "vte z scale/off %u%u xy/z/w transformed %u%u%u zscale %g zoffset %g zmin %g zmax %g "
-                          "vp_clamp_off %u",
+                          "vp_clamp_off %u cull %u front %u%s",
                           u32(vs_info.pgm_hash), u32(regs.primitive_type), u32(cc.clip_disable),
                           u32(regs.IsClipDisabled()), u32(cc.clip_space), u32(cc.zclip_near_disable),
                           u32(cc.zclip_far_disable), u32(vc.zscale_enable), u32(vc.zoffset_enable),
                           u32(vc.xy_transformed), u32(vc.z_transformed), u32(vc.w_transformed), vp.zscale,
                           vp.zoffset, vd.zmin, vd.zmax,
-                          u32(regs.depth_render_override.disable_viewport_clamp));
+                          u32(regs.depth_render_override.disable_viewport_clamp),
+                          u32(regs.polygon_control.CullingMode()),
+                          u32(regs.polygon_control.front_face),
+                          quad_triangles ? " (quad list as triangles)" : "");
             FrameCapture::Note(clip_note);
             const auto& vs0 = regs.viewport_scissors[0];
             char rect_note[320];
@@ -3284,6 +3356,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const DrawIndirectParams params = {
         .vertex_sgpr_offset = vertex_sgpr_offset,
         .instance_sgpr_offset = instance_sgpr_offset,
+        .indirect = true,
     };
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline(params);
     if (!pipeline) {
@@ -3322,6 +3395,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     if (!BindResources(pipeline)) {
         return;
+    }
+    if (const auto type = pipeline->GetGraphicsKey().prim_type;
+        type == AmdGpu::PrimitiveType::QuadList || type == AmdGpu::PrimitiveType::RectList ||
+        type == AmdGpu::PrimitiveType::PatchPrimitive) {
+        Gow3Stats::tessellated_draws.fetch_add(1, std::memory_order_relaxed);
     }
     const auto state = BeginRendering(pipeline);
 
@@ -5687,6 +5765,56 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
     index_bind = {buffer->Handle(), offset, index_type};
+}
+
+u32 Rasterizer::ResolveQuadListIndices(bool is_indexed, u32 index_offset) {
+    const auto& regs = Regs();
+    const u32 quad_indices = regs.num_indices;
+    const u32 count = QuadList::TriangleIndexCount(quad_indices);
+    if (!count) {
+        return 0;
+    }
+    // Without an index buffer the indices are the draw's vertex numbers, in 16 bits while they
+    // stay below the value that restarts a primitive.
+    const bool is_index16 =
+        is_indexed ? regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16
+                   : quad_indices <= 0xFFFF;
+    const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
+    const void* quads = nullptr;
+    if (is_indexed) {
+        const VAddr address =
+            regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
+        const u64 size = u64(quad_indices) * index_size;
+        if (!memory->IsValidGpuMapping(address, size)) {
+            static bool noted = false;
+            if (!std::exchange(noted, true)) {
+                std::printf("GPU: a quad list's %u indices at %#llx are not in the game's memory: "
+                            "not drawn\n",
+                            quad_indices, static_cast<unsigned long long>(address));
+            }
+            return 0;
+        }
+        // Read from the game's memory, as it holds what the game wrote. Indices a compute shader
+        // wrote would be read as the game last saw them: said once, should a game ever do that.
+        if (buffer_cache.IsRangeGpuWrittenShared(address, size)) {
+            static bool noted = false;
+            if (!std::exchange(noted, true)) {
+                std::printf("GPU: a quad list's indices at %#llx were written by the GPU; its "
+                            "triangles are made from the game's memory (GOW3_QUAD_TRIANGLES=0 "
+                            "draws quad lists with tessellation)\n",
+                            static_cast<unsigned long long>(address));
+            }
+        }
+        quads = reinterpret_cast<const void*>(address);
+    }
+    auto& stream = buffer_cache.GetStreamBuffer();
+    const auto [data, offset] = stream.Map(u64(count) * index_size, index_size);
+    ASSERT_MSG(data, "No memory for the {} indices of a quad list", count);
+    QuadList::WriteTriangleIndices(quads, quad_indices, index_size, data);
+    stream.Commit();
+    index_bind = {stream.Handle(), offset,
+                  is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32};
+    return count;
 }
 
 // gow3 3 Dec 2026 (drivers without sparse binding): an arena merged into another while this
@@ -8408,7 +8536,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     }
     UpdateViewportScissorState();
     UpdateDepthStencilState(pipeline ? pipeline->GetGraphicsKey().wall_emblem : 0);
-    UpdatePrimitiveState(is_indexed);
+    UpdatePrimitiveState(is_indexed, pipeline && QuadListAsTriangles(pipeline, Regs()));
     UpdateRasterizationState();
     UpdateColorBlendingState(pipeline);
 
@@ -8874,8 +9002,11 @@ void Rasterizer::UpdateDepthStencilState(const u32 wall_emblem) const {
     }
 }
 
-void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
+void Rasterizer::UpdatePrimitiveState(const bool is_indexed, const bool quad_triangles) const {
     const auto& regs = Regs();
+    // gow3 12 Dec 2026: a quad list drawn as a triangle list restarts as a triangle list does.
+    const auto restart_type =
+        quad_triangles ? AmdGpu::PrimitiveType::TriangleList : regs.primitive_type;
     auto& dynamic_state = scheduler.GetDynamicState();
 
     const auto is_list_topology = [](const AmdGpu::PrimitiveType type) {
@@ -8894,8 +9025,8 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
 
     const auto prim_restart =
         (regs.enable_primitive_restart & 1) != 0 &&
-        (instance.IsListRestartSupported() || !is_list_topology(regs.primitive_type)) &&
-        (instance.IsPatchListRestartSupported() || !is_patch_list_topology(regs.primitive_type));
+        (instance.IsListRestartSupported() || !is_list_topology(restart_type)) &&
+        (instance.IsPatchListRestartSupported() || !is_patch_list_topology(restart_type));
     ASSERT_MSG(!is_indexed || !prim_restart || regs.primitive_restart_index == 0xFFFF ||
                    regs.primitive_restart_index == 0xFFFFFFFF,
                "Primitive restart index other than -1 is not supported yet");

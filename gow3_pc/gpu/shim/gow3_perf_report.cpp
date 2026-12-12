@@ -484,8 +484,8 @@ void ReportFrames(const double* sorted_ms, std::size_t count, double window_s) {
     }
     const FrameSummary f = SummarizeFrames(sorted_ms, count);
     last_fps = window_s > 0 ? double(count) / window_s : 0.0;
-    static std::uint64_t last[9];
-    const std::uint64_t now[9] = {Gow3Stats::draws.load(),
+    static std::uint64_t last[12];
+    const std::uint64_t now[12] = {Gow3Stats::draws.load(),
                                   Gow3Stats::dispatches.load(),
                                   Gow3Stats::submissions.load(),
                                   Gow3Stats::queue_submits.load(),
@@ -493,7 +493,10 @@ void ReportFrames(const double* sorted_ms, std::size_t count, double window_s) {
                                   Gow3Stats::render_passes.load(),
                                   Gow3Stats::render_passes_resumed.load(),
                                   Gow3Stats::attachment_pixels_loaded.load(),
-                                  Gow3Stats::attachment_pixels_stored.load()};
+                                  Gow3Stats::attachment_pixels_stored.load(),
+                                  Gow3Stats::draws_without_effect.load(),
+                                  Gow3Stats::quad_lists_as_triangles.load(),
+                                  Gow3Stats::tessellated_draws.load()};
     const double frames = count ? double(count) : 1.0;
     // gow3 12 Dec 2026: the Metal encoders MoltenVK makes of the frame's commands, what ended the
     // compute encoders, and what lay between a render pass and the next one on the same
@@ -542,12 +545,15 @@ void ReportFrames(const double* sorted_ms, std::size_t count, double window_s) {
     std::printf("Perf frames (5 s): %.1f FPS, avg %.1f ms, 1%% low %.1f FPS, 0.1%% low %.1f FPS, max %.1f ms; "
                 "frames over 33 ms %u, over 50 ms %u, over 100 ms %u; per frame: %.0f draws, %.0f dispatches, "
                 "%.1f guest submissions, %.1f queue submits, %.1f images created, %.1f render passes (%.1f on "
-                "the attachments of the pass before; attachment megapixels: %.1f loaded, %.1f stored)\n",
+                "the attachments of the pass before; attachment megapixels: %.1f loaded, %.1f stored), "
+                "%.1f draws without effect left out, %.1f quad lists as triangles, %.1f draws with "
+                "tessellation\n",
                 last_fps.load(), f.avg_ms, f.low1_fps, f.low01_fps, f.max_ms, f.over_33, f.over_50, f.over_100,
                 (now[0] - last[0]) / frames, (now[1] - last[1]) / frames, (now[2] - last[2]) / frames,
                 (now[3] - last[3]) / frames, (now[4] - last[4]) / frames, (now[5] - last[5]) / frames,
                 (now[6] - last[6]) / frames, (now[7] - last[7]) / frames / 1e6,
-                (now[8] - last[8]) / frames / 1e6);
+                (now[8] - last[8]) / frames / 1e6, (now[9] - last[9]) / frames,
+                (now[10] - last[10]) / frames, (now[11] - last[11]) / frames);
     std::copy(std::begin(now), std::end(now), std::begin(last));
 }
 

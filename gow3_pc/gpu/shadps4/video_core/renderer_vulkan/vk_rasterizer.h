@@ -252,12 +252,16 @@ private:
     void UpdateDepthStencilState(u32 wall_emblem = 0) const;
     /// gow3: the squaring pipeline of a scaled MIN/MAX blend when this draw can use it.
     vk::Pipeline SquarePass(const GraphicsPipeline& pipeline) const;
-    void UpdatePrimitiveState(bool is_indexed) const;
+    void UpdatePrimitiveState(bool is_indexed, bool quad_triangles) const;
     void UpdateRasterizationState() const;
     void UpdateColorBlendingState(const GraphicsPipeline* pipeline) const;
 
     bool FilterDraw();
     bool FilterDrawPasses() const;
+    /// gow3 12 Dec 2026: whether the draw being recorded can change nothing: no color or depth
+    /// attachment (PrepareRenderState has run), no shader stage that stores to a buffer or an
+    /// image, and no occlusion query counting its pixels. See DrawRecord.
+    bool DrawWithoutEffect(const GraphicsPipeline* pipeline) const;
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                     bool is_indexed, u32 index_offset);
@@ -364,6 +368,10 @@ private:
     void ResolveVertexBuffers(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
     void EmitVertexBuffers();
     void ResolveIndexBuffer(u32 index_offset);
+    /// gow3 12 Dec 2026: for a quad list drawn as a triangle list (vk_quad_list.h): writes the
+    /// triangles' indices and sets index_bind to them. Returns the number of indices to draw, 0
+    /// when there is nothing to draw (no whole quad, or index data outside the game's memory).
+    u32 ResolveQuadListIndices(bool is_indexed, u32 index_offset);
     void EmitIndexBuffer();
 
     void ResetBindings(bool is_compute);

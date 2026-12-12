@@ -38,6 +38,7 @@
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+#include "video_core/renderer_vulkan/vk_quad_list.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
@@ -312,7 +313,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         info.sw.vs.instance_sgpr_offset = sel.draw_indirect_params.instance_sgpr_offset;
         info.sw.vs.tess_emulated_primitive =
             regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
-            regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
+            (regs.primitive_type == AmdGpu::PrimitiveType::QuadList && !QuadListAsTriangles(sel));
         break;
     case SwStage::TessellationControl: {
         info.sw.tcs.num_input_control_points = regs.ls_hs_config.hs_input_control_points;
@@ -338,6 +339,10 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     sel.regs = &liverpool->regs;
+    quads_as_triangles =
+        QuadList::DrawnAsTriangles(instance.GetDriverID() == vk::DriverId::eMoltenvk);
+    std::printf("GPU: quad lists are drawn %s (GOW3_QUAD_TRIANGLES)\n",
+                quads_as_triangles ? "as triangle lists" : "with tessellation");
     const auto& vk12_props = instance.GetVk12Properties();
     // gow3 5 Nov 2026: 1024-thread skinning workgroups as 4 of 256 on NVIDIA (Shader::WorkgroupSplit,
     // runtime_info.h). Set before any shader is loaded: the split shaders have their own cache names.
@@ -1398,6 +1403,13 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     return it->second.get();
 }
 
+bool PipelineCache::QuadListAsTriangles(const PipelineSelection& sel) const {
+    const auto& regs = *sel.regs;
+    return quads_as_triangles && regs.primitive_type == AmdGpu::PrimitiveType::QuadList &&
+           !sel.draw_indirect_params.indirect && !regs.stage_enable.gs_en &&
+           !regs.stage_enable.hs_en;
+}
+
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = (*sel.regs);
@@ -1417,7 +1429,8 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     key.depth_clip_enable = regs.clipper_control.ZclipEnable();
     key.clip_space = regs.clipper_control.clip_space;
     key.provoking_vtx_last = regs.polygon_control.provoking_vtx_last;
-    key.prim_type = regs.primitive_type;
+    key.prim_type =
+        QuadListAsTriangles(sel) ? AmdGpu::PrimitiveType::TriangleList : regs.primitive_type;
     key.polygon_mode = regs.polygon_control.PolyMode();
     key.patch_control_points =
         regs.stage_enable.hs_en ? regs.ls_hs_config.hs_input_control_points : 0;

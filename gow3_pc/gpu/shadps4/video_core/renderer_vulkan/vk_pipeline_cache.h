@@ -81,6 +81,9 @@ struct Program {
 struct DrawIndirectParams {
     u16 vertex_sgpr_offset;
     u32 instance_sgpr_offset;
+    /// gow3: set for indirect draws. Their index counts are not known when the draw is recorded,
+    /// so their quad lists stay tessellated (vk_quad_list.h).
+    bool indirect = false;
 };
 
 } // namespace Vulkan
@@ -228,6 +231,14 @@ private:
     /// gow3: this draw's shaders and pipeline compile at once instead of being skipped while
     /// they compile in the background (draws into small color targets only).
     bool sync_compile = false;
+    /// gow3 12 Dec 2026: quad lists are drawn as triangle lists (vk_quad_list.h). Fixed for the
+    /// session, so every selection of a draw (GPU thread, preparation workers) agrees.
+    bool quads_as_triangles = false;
+    /// Whether this selection's draw is a quad list drawn as a triangle list: its pipeline has the
+    /// triangle list topology and no tessellation stages, and the rasterizer draws it with the
+    /// triangles' indices. Not with a geometry or tessellation stage (they take the quads), and
+    /// not for indirect draws.
+    [[nodiscard]] bool QuadListAsTriangles(const PipelineSelection& sel) const;
     bool RefreshGraphicsKey(PipelineSelection& sel);
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();

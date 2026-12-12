@@ -187,6 +187,11 @@ inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<unsigned long> gpu_thread_id{0}; ///< Windows thread id of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
+/// gow3 12 Dec 2026: draws not recorded because they could change nothing
+/// (Rasterizer::DrawWithoutEffect), quad lists drawn as triangle lists (vk_quad_list.h), and draws
+/// recorded with tessellation stages (quad and rectangle lists drawn as patches, and the game's own
+/// patches): on MoltenVK each of those splits its render pass. Running totals for "Perf frames".
+inline std::atomic<std::uint64_t> draws_without_effect{0}, quad_lists_as_triangles{0}, tessellated_draws{0};
 /// Frames the GPU command thread has started (display pass), for per-frame diagnostics.
 inline std::atomic<std::uint64_t> gpu_frames{0};
 /// Wall time spent in operations suspected of stalls (ns, all threads).
