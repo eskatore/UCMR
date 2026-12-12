@@ -5,6 +5,7 @@
 #include "gow3_perf_log.h"
 #include <atomic>
 #include <chrono>
+#include <bit>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -351,8 +352,22 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         Shader::WorkgroupSplitOn() =
             env && env[0] ? env[0] == '1'
                           : instance.GetDriverID() == vk::DriverId::eNvidiaProprietary;
-        std::printf("GPU: skinning shaders' 1024-thread workgroups %s (GOW3_WORKGROUP_SPLIT)\n",
-                    Shader::WorkgroupSplitOn() ? "run as 4 workgroups of 256" : "run whole");
+        if (const char* size = std::getenv("GOW3_WORKGROUP_SPLIT_SIZE"); size && size[0]) {
+            const u32 threads = u32(std::strtoul(size, nullptr, 10));
+            if (threads >= 32 && threads <= 512 && std::has_single_bit(threads)) {
+                Shader::WorkgroupSplitHostSize() = threads;
+                Shader::WorkgroupSplitWide() = true;
+            }
+        }
+        if (Shader::WorkgroupSplitOn()) {
+            std::printf("GPU: skinning shaders' 1024-thread workgroups run as %u workgroups of %u%s "
+                        "(GOW3_WORKGROUP_SPLIT, GOW3_WORKGROUP_SPLIT_SIZE)\n",
+                        1024 / Shader::WorkgroupSplitHostSize(), Shader::WorkgroupSplitHostSize(),
+                        Shader::WorkgroupSplitWide() ? ", cs 0c936dd6 too" : "");
+        } else {
+            std::printf("GPU: skinning shaders' 1024-thread workgroups run whole "
+                        "(GOW3_WORKGROUP_SPLIT)\n");
+        }
     }
     // gow3 28 Nov 2026: on Intel's drivers an `if` with a barrier in it is run by every thread
     // (uniform_barrier_pass.cpp; GOW3_DIVERGENT_BARRIERS). Set before any shader is loaded: those

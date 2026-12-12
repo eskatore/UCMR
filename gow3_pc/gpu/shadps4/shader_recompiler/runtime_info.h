@@ -287,12 +287,25 @@ inline bool& WorkgroupSplitOn() {
     static bool on = false;
     return on;
 }
+/// Test switch GOW3_WORKGROUP_SPLIT_SIZE=<32|64|128|256|512> (with the split on): the threads of
+/// one host workgroup, and cs 0c936dd6 is split too. It is the third shader of the family, with
+/// the same 1024-thread workgroup and nothing shared between its threads. For measuring how a
+/// GPU that runs one workgroup on one core (Apple's) takes smaller workgroups.
+inline u32& WorkgroupSplitHostSize() {
+    static u32 size = 256;
+    return size;
+}
+inline bool& WorkgroupSplitWide() {
+    static bool wide = false;
+    return wide;
+}
 inline bool WorkgroupSplitListed(u64 pgm_hash) {
-    return WorkgroupSplitOn() && (pgm_hash == 0x8f067540 || pgm_hash == 0x7d7e7206);
+    return WorkgroupSplitOn() && (pgm_hash == 0x8f067540 || pgm_hash == 0x7d7e7206 ||
+                                  (WorkgroupSplitWide() && pgm_hash == 0x0c936dd6));
 }
 /// How many host workgroups one guest workgroup runs as (1: unchanged).
 inline u32 WorkgroupSplit(u64 pgm_hash, const std::array<u32, 3>& size) {
-    constexpr u32 HostSize = 256;
+    const u32 HostSize = WorkgroupSplitHostSize();
     if (!WorkgroupSplitListed(pgm_hash) || size[1] != 1 || size[2] != 1 || size[0] <= HostSize ||
         size[0] % HostSize != 0) {
         return 1;
