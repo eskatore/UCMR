@@ -197,6 +197,8 @@ public:
 
     u64 Flush();
     void Finish();
+    /// Submits before a draw that starts another render pass (GOW3_SUBMIT_EVERY_PASSES).
+    void SubmitBetweenPasses(const GraphicsPipeline* pipeline);
     void OnSubmit();
 
     PipelineCache& GetPipelineCache() {

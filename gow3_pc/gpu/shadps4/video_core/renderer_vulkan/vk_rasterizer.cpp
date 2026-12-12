@@ -2786,6 +2786,43 @@ static void LogDisplayModelDraw(const AmdGpu::Regs& regs, const GraphicsPipeline
     std::fflush(stdout);
 }
 
+// gow3 12 Dec 2026 (test switch, off by default): GOW3_SUBMIT_EVERY_PASSES=n hands the command
+// buffer to the GPU once n render passes were begun in it. Without it a submission happens only
+// where the guest waits for a result (readbacks, ray casts, the end of a guest submission), so a
+// long run of passes reaches the GPU in one piece; on Apple silicon under MoltenVK the GPU was
+// measured idle for ~3 ms a frame before such a late command buffer.
+// Called where a draw has its targets (PrepareRenderState) and has recorded nothing of its own
+// yet (BindResources comes after). It submits only between two passes, never inside one: a pass
+// cut in two reloads and stores every attachment, which costs a tile-based GPU more than the
+// earlier start gains. A draw continues the open pass when the render state memo would be used
+// for it; an open pass the memo does not describe (clears, feedback loops) is left alone, so
+// the submission then waits for the next sure pass boundary.
+// Not covered: a run of compute dispatches is never cut, so dispatches recorded after the last
+// pass go out with the passes that follow them.
+void Rasterizer::SubmitBetweenPasses(const GraphicsPipeline* pipeline) {
+    static const u32 every = [] {
+        const char* env = std::getenv("GOW3_SUBMIT_EVERY_PASSES");
+        const u32 n = env ? u32(std::strtoul(env, nullptr, 10)) : 0;
+        if (n) {
+            std::printf("GPU: submits after every %u render passes (GOW3_SUBMIT_EVERY_PASSES)\n", n);
+            std::fflush(stdout);
+        }
+        return n;
+    }();
+    if (!every || scheduler.PassesSinceSubmit() < every) {
+        return;
+    }
+    if (DrawWithoutEffect(pipeline)) {
+        return; // not recorded, so it starts no pass and ends none
+    }
+    if (scheduler.IsRendering() &&
+        (!begin_memo.valid || (scheduler.IsRenderingWith(begin_memo.state) &&
+                               SameBeginSignature(pipeline, begin_memo.signature)))) {
+        return;
+    }
+    Flush();
+}
+
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     const auto* fragment=pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -2940,6 +2977,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     motion_geometry = 0;
 
     PrepareRenderState(pipeline);
+    SubmitBetweenPasses(pipeline);
     LogDisplayModelDraw(regs, pipeline, fragment,
                         fragment ? FindPreparedStage(*fragment) : nullptr);
     const bool upscaled_instead = upscaler->CompositeFrames() && fragment &&

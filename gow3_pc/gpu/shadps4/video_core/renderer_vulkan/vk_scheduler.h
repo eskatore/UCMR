@@ -972,6 +972,17 @@ public:
         return is_rendering && render_state == state;
     }
 
+    /// Whether a render pass is open.
+    [[nodiscard]] bool IsRendering() const {
+        return is_rendering;
+    }
+
+    /// Render passes begun in the command buffer being recorded, that is since the last
+    /// submission (GOW3_SUBMIT_EVERY_PASSES).
+    [[nodiscard]] u32 PassesSinceSubmit() const {
+        return passes_since_submit;
+    }
+
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
         return !(is_rendering && render_state == state);
@@ -1082,6 +1093,7 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    u32 passes_since_submit = 0;
     bool has_render_state = false; ///< gow3: render_state holds a begun instance (BeginRendering)
     // gow3: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;

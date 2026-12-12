@@ -182,6 +182,7 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     // gow3 11 Dec 2026: the pass as a tile-based GPU pays for it (vk_pass_stats.h, "Perf frames").
     const PassLoad load = MeasurePass(has_render_state ? &render_state : nullptr, new_state);
     Gow3Stats::render_passes.fetch_add(1, std::memory_order_relaxed);
+    ++passes_since_submit;
     Gow3Stats::render_passes_resumed.fetch_add(load.resumed ? 1 : 0, std::memory_order_relaxed);
     Gow3Stats::attachment_pixels_loaded.fetch_add(load.loaded_pixels, std::memory_order_relaxed);
     Gow3Stats::attachment_pixels_stored.fetch_add(load.stored_pixels, std::memory_order_relaxed);
@@ -987,6 +988,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     }
 
     EndRendering();
+    passes_since_submit = 0;
     if (has_held_barrier) {
         RecordHeldBarrier(); // the next command buffer's commands come after this one's dispatches
     }
