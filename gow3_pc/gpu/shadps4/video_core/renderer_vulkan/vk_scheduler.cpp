@@ -72,6 +72,23 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         (!instance.HasGpuCheckpoints() && checkpoints && checkpoints[0] && checkpoints[0] != '0')) {
         CreateBreadcrumbs();
     }
+    // LOCAL DIAGNOSTIC (not for the PR): see cb_lead_fill.
+    if (const char* lead = std::getenv("GOW3_CB_LEAD_FILL"); lead && lead[0] == '1') {
+        const vk::Device device = instance.GetDevice();
+        auto [result, buffer] = device.createBuffer(
+            vk::BufferCreateInfo{.size = 16, .usage = vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc});
+        const auto needs = device.getBufferMemoryRequirements(buffer);
+        u32 type = 0;
+        while (type < 32 && !(needs.memoryTypeBits & (1u << type))) ++type;
+        auto [memory_result, memory] = device.allocateMemory(
+            vk::MemoryAllocateInfo{.allocationSize = needs.size, .memoryTypeIndex = type});
+        if (result == vk::Result::eSuccess && memory_result == vk::Result::eSuccess &&
+            device.bindBufferMemory(buffer, memory, 0) == vk::Result::eSuccess) {
+            lead_buffer = buffer;
+            cb_lead_fill = true;
+        }
+        std::printf("GPU: every command buffer starts with a 4-byte fill (GOW3_CB_LEAD_FILL)\n");
+    }
     if (threaded_recording && !(env && env[0] == '0')) {
         record_chunk = AcquireChunk();
         recorder_thread = std::jthread(std::bind_front(&Scheduler::RecorderThread, this));
@@ -292,6 +309,15 @@ void Scheduler::RecordHeldBarrier() {
 // depth and stencil tests, and a game reads that counter before and after the draws it asks
 // about; here those draws are counted by Vulkan occlusion queries, one per render pass.
 void Scheduler::BeginOcclusionQuery() {
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_NO_OCCLUSION=1 never opens a query, to measure what
+    // the per-pass queries cost under MoltenVK (the end half is never written).
+    static const bool no_occlusion = [] {
+        const char* env = std::getenv("GOW3_NO_OCCLUSION");
+        return env && env[0] == '1';
+    }();
+    if (no_occlusion) {
+        return;
+    }
     if (!occlusion_pool) {
         occlusion_pool = Check<"create occlusion query pool">(
             instance.GetDevice().createQueryPoolUnique(vk::QueryPoolCreateInfo{
@@ -411,7 +437,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     }
     Gow3Copy::FlushBatch();
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
-    Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
+    RecordCpuWork([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
         Gow3Copy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
             done->fetch_add(1, std::memory_order_release);
@@ -947,6 +973,11 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
     ++record_serial; // gow3: a new command buffer binds nothing (RecordSerial)
+    if (cb_lead_fill) { // LOCAL DIAGNOSTIC: a fill (compute encoder), then a copy (blit encoder) so the
+        // fill keeps an encoder of its own.
+        current_cmdbuf.fillBuffer(lead_buffer, 0, 4, 0);
+        current_cmdbuf.copyBuffer(lead_buffer, lead_buffer, vk::BufferCopy{.srcOffset = 0, .dstOffset = 8, .size = 4});
+    }
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();

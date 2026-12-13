@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <unordered_map>
 #include <chrono>
+#include <mutex>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -135,9 +139,88 @@ void Runtime::TickFrame() {
     staging_pool.TickFrame();
 }
 
+// LOCAL DIAGNOSTIC (not for the PR): GOW3_COPY_SITES=1 prints, every 5 s, the callers of
+// Runtime::CopyBuffer by bytes copied (offsets in the runtime image, for atos).
+static void NoteCopySite(void* caller, u64 bytes, bool flushed, u64 regions) {
+    static const bool on = [] {
+        const char* env = std::getenv("GOW3_COPY_SITES");
+        return env && env[0] == '1';
+    }();
+    if (!on) {
+        return;
+    }
+    struct Entry {
+        u64 calls = 0, bytes = 0, max = 0, flushes = 0, regions = 0, max_regions = 0, big = 0;
+    };
+    static std::mutex mutex;
+    static std::unordered_map<uintptr_t, Entry> sites;
+    static auto last = std::chrono::steady_clock::now();
+    std::scoped_lock lock{mutex};
+    uintptr_t site = reinterpret_cast<uintptr_t>(caller);
+#ifndef _WIN32
+    if (Dl_info info{}; dladdr(caller, &info) && info.dli_fbase) {
+        site -= reinterpret_cast<uintptr_t>(info.dli_fbase);
+    }
+#endif
+    auto& e = sites[site];
+    ++e.calls;
+    e.bytes += bytes;
+    e.max = std::max(e.max, bytes);
+    e.flushes += flushed;
+    e.regions += regions;
+    e.max_regions = std::max(e.max_regions, regions);
+    e.big += regions > 256;
+    if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds{5}) {
+        last = now;
+        std::vector<std::pair<u64, uintptr_t>> order;
+        for (const auto& [s, v] : sites) {
+            order.emplace_back(v.bytes, s);
+        }
+        std::ranges::sort(order, std::greater{});
+        std::string text;
+        for (size_t i = 0; i < std::min<size_t>(order.size(), 8); ++i) {
+            const auto& v = sites[order[i].second];
+            text += fmt::format(" {:#x}: {} calls, {} KB, max {} KB, {} flushes, {} regions (max {}, {} calls over 256);",
+                                order[i].second, v.calls, v.bytes >> 10, v.max >> 10, v.flushes,
+                                v.regions, v.max_regions, v.big);
+        }
+        std::printf("Copy sites (5 s):%s\n", text.c_str());
+        std::fflush(stdout);
+        sites.clear();
+    }
+}
+
+
+// LOCAL DIAGNOSTIC (not for the PR): copies listed while an effect trace runs (see
+// GOW3_EFFECT_TRACE_TRIGGER in vk_rasterizer.cpp), each with its caller, regions, bytes, buffer
+// sizes and the effect shader dispatched last before it (0: another dispatch came between).
+std::atomic<int> g_copy_log_left{0};
+std::atomic<u64> g_copy_after_effect{0};
+static void NoteCopyTrace(void* caller, u64 regions, u64 bytes, u64 src_size, u64 dst_size,
+                          u64 first_size) {
+    const u64 effect = g_copy_after_effect.exchange(0);
+    if (g_copy_log_left.load(std::memory_order_relaxed) <= 0) {
+        return;
+    }
+    g_copy_log_left.fetch_sub(1);
+    uintptr_t site = reinterpret_cast<uintptr_t>(caller);
+#ifndef _WIN32
+    if (Dl_info info{}; dladdr(caller, &info) && info.dli_fbase) {
+        site -= reinterpret_cast<uintptr_t>(info.dli_fbase);
+    }
+#endif
+    std::printf("Copy trace: caller %#llx, %llu regions, %llu bytes (first %llu), src %llu KB, dst %llu KB, after effect %08llx\n",
+                static_cast<unsigned long long>(site), static_cast<unsigned long long>(regions),
+                static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(first_size),
+                static_cast<unsigned long long>(src_size >> 10),
+                static_cast<unsigned long long>(dst_size >> 10),
+                static_cast<unsigned long long>(effect));
+    std::fflush(stdout);
+}
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies, std::source_location where) {
     scheduler.EndRendering();
+    void* const copy_caller = __builtin_return_address(0);
 
     // gow3: many regions (HLE copy shaders) are tracked as one bounding range per buffer:
     // conservative for barriers, and two tree lookups instead of two per region.
@@ -164,6 +247,15 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
     }
     if (needs_flush) {
         FlushBarriers();
+    }
+    {
+        u64 bytes = 0;
+        for (const auto& copy : copies) {
+            bytes += copy.size;
+        }
+        NoteCopySite(copy_caller, bytes, needs_flush, copies.size());
+        NoteCopyTrace(copy_caller, copies.size(), bytes, src->SizeBytes(), dst->SizeBytes(),
+                      copies.empty() ? 0 : copies[0].size); // LOCAL DIAGNOSTIC
     }
     if (BarrierStatsEnabled()) {
         u64 bytes = 0;
@@ -192,12 +284,33 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
                          copies.size(), (bytes + 1023) >> 10, src->SizeBytes() >> 20,
                          dst->SizeBytes() >> 20);
     }
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_COPY_TWICE=1 records every buffer copy twice (the
+    // same regions again), to see whether a long GPU interval grows with the copies. A value other
+    // than 1 doubles only the copies made from that source line (for example 4644).
+    static const int copy_twice_line = [] {
+        const char* env = std::getenv("GOW3_COPY_TWICE");
+        return env ? std::atoi(env) : 0;
+    }();
+    const bool copy_twice = copy_twice_line == 1 ||
+                            (copy_twice_line > 1 && where.line() == static_cast<u32>(copy_twice_line));
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_COPY_SKIP=<line> leaves out the copies made from that
+    // source line (wrong data, a test of where a GPU stall sits only).
+    static const int copy_skip_line = [] {
+        const char* env = std::getenv("GOW3_COPY_SKIP");
+        return env ? std::atoi(env) : 0;
+    }();
+    if (copy_skip_line > 0 && where.line() == static_cast<u32>(copy_skip_line)) {
+        return;
+    }
     scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
-                      regions = scheduler.RecordData(copies), label](vk::CommandBuffer cmdbuf) {
+                      regions = scheduler.RecordData(copies), label, copy_twice](vk::CommandBuffer cmdbuf) {
         if (label[0]) {
             cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = label.data()});
         }
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
+        if (copy_twice) {
+            cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
+        }
         if (label[0]) {
             cmdbuf.endDebugUtilsLabelEXT();
         }
@@ -219,6 +332,30 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
 }
 
 void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value) {
+    { // LOCAL DIAGNOSTIC (not for the PR): GOW3_FILL_LOG=1 lists GPU fills of 4 KB or more (the
+      // first 400); GOW3_FILL_SKIP_MIN=<bytes> drops GPU fills of that size or more.
+        static const bool log = [] {
+            const char* env = std::getenv("GOW3_FILL_LOG");
+            return env && env[0] == '1';
+        }();
+        static const u64 skip_min = [] {
+            const char* env = std::getenv("GOW3_FILL_SKIP_MIN");
+            return env ? std::strtoull(env, nullptr, 0) : 0ull;
+        }();
+        static int logged = 0;
+        if (log && size >= 4096 && logged < 400) {
+            ++logged;
+            std::printf("GPU fill: %llu bytes (%llu KB) value %#x at %llu in a %llu KB buffer\n",
+                        static_cast<unsigned long long>(size),
+                        static_cast<unsigned long long>(size >> 10), value,
+                        static_cast<unsigned long long>(offset),
+                        static_cast<unsigned long long>(dst->SizeBytes() >> 10));
+            std::fflush(stdout);
+        }
+        if (skip_min && size >= skip_min) {
+            return;
+        }
+    }
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, size, true)) {
@@ -1069,6 +1206,48 @@ void Runtime::FlushBarriers() {
     if (!dep_info.memoryBarrierCount && !dep_info.imageMemoryBarrierCount) {
         return;
     }
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_RUN_BREAK_LOG=1 prints, every 4000 barriers, what
+    // was recorded first after the last dispatch when a barrier is recorded outside a dispatch run.
+    static const bool run_break_log = [] {
+        const char* env = std::getenv("GOW3_RUN_BREAK_LOG");
+        return env && env[0] == '1';
+    }();
+    if (run_break_log) {
+        static std::unordered_map<std::string, u64> sites;
+        static u64 notes = 0;
+        std::string key;
+        if (scheduler.InDispatchRun()) {
+            key = flushing_for_dispatch ? "in run (for dispatch)" : "in run (other flush)";
+        } else if (!scheduler.run_break_valid) {
+            key = "no dispatch yet";
+        } else {
+            const auto& site = scheduler.run_break_site;
+            const char* file = std::strrchr(site.file_name(), '/');
+            key = fmt::format("{}:{} {}{}", file ? file + 1 : site.file_name(), site.line(),
+                              flushing_for_dispatch ? "(for dispatch) " : "", site.function_name());
+            if (key.size() > 150) {
+                key.resize(150);
+            }
+        }
+        ++sites[key];
+        if (++notes % 4000 == 0) {
+            std::vector<std::pair<u64, std::string>> top;
+            for (const auto& [k, v] : sites) {
+                top.emplace_back(v, k);
+            }
+            std::sort(top.rbegin(), top.rend());
+            std::printf("Run break log (%llu barriers):\n", static_cast<unsigned long long>(notes));
+            for (size_t i = 0; i < top.size() && i < 12; ++i) {
+                std::printf("  %6llu %s\n", static_cast<unsigned long long>(top[i].first),
+                            top[i].second.c_str());
+            }
+            std::fflush(stdout);
+            sites.clear();
+        }
+    }
+    if (!flushing_for_dispatch && scheduler.InDispatchRun()) {
+        Gow3Stats::dispatch_barriers[4].fetch_add(1, std::memory_order_relaxed); // "Perf encoders"
+    }
 
     scheduler.EndRendering();
     scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
@@ -1093,11 +1272,28 @@ void Runtime::FlushBarriers() {
 
 void Runtime::FlushBarriersForDispatch() {
     BeforeImageAccess();
+    const bool in_run = scheduler.InDispatchRun() &&
+                        (memory_barrier.srcStageMask || !image_barriers.empty());
     if (!image_barriers.empty() ||
         memory_barrier.srcStageMask != vk::PipelineStageFlagBits2::eComputeShader ||
         !scheduler.CanHoldComputeBarrier(first_access_serial)) {
+        if (in_run) {
+            // gow3 12 Dec 2026 (Mac performance): why a barrier between dispatches was recorded
+            // ("Perf encoders", dispatch barriers); FlushBarriers() below counts none of its own.
+            const auto other_stages = u64(memory_barrier.srcStageMask & ~vk::PipelineStageFlagBits2::eComputeShader);
+            const int reason = !image_barriers.empty() ? 1 : other_stages ? 2 : 3;
+            if (reason == 2) {
+                Gow3Stats::dispatch_barrier_stages.fetch_or(other_stages, std::memory_order_relaxed);
+            }
+            Gow3Stats::dispatch_barriers[reason].fetch_add(1, std::memory_order_relaxed);
+        }
+        flushing_for_dispatch = true;
         FlushBarriers();
+        flushing_for_dispatch = false;
         return;
+    }
+    if (in_run) {
+        Gow3Stats::dispatch_barriers[0].fetch_add(1, std::memory_order_relaxed);
     }
     if (BarrierStatsEnabled()) {
         NoteBarrierStat(0);

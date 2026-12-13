@@ -177,6 +177,12 @@ inline std::atomic<std::uint64_t> render_passes{0}, render_passes_resumed{0}, at
 /// by kind, what ended the compute encoders, and what lay between a render pass and the next one on
 /// the same attachments. Running totals for the "Perf encoders" line.
 inline std::atomic<std::uint64_t> metal_encoders[5]{}, compute_encoders_ended_by[5]{}, passes_resumed_after[16]{};
+/// Pipeline barriers recorded right after a compute dispatch, while its run of dispatches could
+/// still go on (Runtime::FlushBarriersForDispatch, Runtime::FlushBarriers), by what happened to
+/// them: [0] held, [1] recorded for image barriers, [2] recorded for stages other than compute
+/// (`dispatch_barrier_stages`: those stages, ORed), [3] recorded for an access made before the
+/// run, [4] recorded by a flush that is not for a dispatch. Running totals for the "Perf encoders" line.
+inline std::atomic<std::uint64_t> dispatch_barriers[5]{}, dispatch_barrier_stages{0};
 /// Guest writes caught by page protection, and pages currently left unprotected as hot.
 inline std::atomic<std::uint64_t> tracker_faults{0};
 inline std::atomic<std::int64_t> hot_pages{0};

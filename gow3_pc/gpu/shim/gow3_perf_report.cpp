@@ -539,6 +539,17 @@ void ReportFrames(const double* sorted_ms, std::size_t count, double window_s) {
                     "lay between:%s\n",
                     started[1], started[2], started[3], started[4], ended[0], ended[1], ended[2], ended[3],
                     ended[4], between.empty() ? " none" : between.c_str());
+        // gow3 12 Dec 2026: the barriers right after a dispatch, by what happened to them (gow3_toggles.h)
+        static std::uint64_t last_barriers[5];
+        double barriers[5];
+        for (int i = 0; i < 5; ++i) {
+            barriers[i] = per_frame(Gow3Stats::dispatch_barriers[i], last_barriers[i]);
+        }
+        std::printf("Perf encoders: barriers after a dispatch (per frame): held %.1f; recorded for images %.1f, for "
+                    "other stages %.1f (stages 0x%llx), for an access before the run %.1f, by other flushes %.1f\n",
+                    barriers[0], barriers[1], barriers[2],
+                    static_cast<unsigned long long>(Gow3Stats::dispatch_barrier_stages.exchange(0)), barriers[3],
+                    barriers[4]);
     }
     // gow3 11 Dec 2026: the render passes and their attachment megapixels (vk_pass_stats.h), added at the
     // end: the launcher reads the FPS and the draws from the start of this line (display.cpp).

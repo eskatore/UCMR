@@ -27,10 +27,26 @@ the games. This also includes converted or extracted files, patched game images,
 out of game files or executables. If a fix needs game data, it must be generated on the player's PC from
 their own legally obtained copy, using project code or a recipe step.
 
-### 🔒 No decryption, dumping or game-download assistance
+### 🔒 No piracy, licence bypass, dumping or game-download assistance
 
-Do not add game-decryption or copy-protection bypass functionality. Do not provide instructions for
-decrypting or dumping games, links to game downloads, or directions for obtaining unauthorized copies.
+Do not add functionality that gives access to a game the player has not legally obtained, or that bypasses a
+licence or copy protection to do so. Do not provide instructions for dumping games, links to game downloads, or
+directions for obtaining unauthorized copies.
+
+The launcher processes files locally only so that the player's own PS3 copy can work together with their own
+PS4 copy (interoperability), and only within these limits, which every change must keep:
+
+- It works on the player's own copy, on the player's PC. The files it makes are never uploaded, shared or
+  packaged by the project.
+- No keys are part of this repository or its releases. The launcher reads them from RPCS3's public key files,
+  downloaded from RPCS3's repository at a fixed revision and checked by SHA-256.
+- A store copy's executable is read, and a store package (game or DLC) is installed, only with that
+  copy's own RAP licence, which the player supplies. The launcher checks it before it writes anything: a
+  game's RAP must unlock the package's own executable, a DLC's must match it as RPCS3 checks it. A package
+  whose licence does not match is refused.
+- The only packages installed without a licence are the games' own free updates, which Sony publishes without
+  one. When the launcher downloads one, it does so only from Sony's update server and checks it against the
+  SHA-1 Sony gives for it.
 
 ### 🛑 No copied or identically reproduced proprietary game code
 
@@ -125,11 +141,31 @@ its code at the same time, so these rules keep pull requests from colliding:
 1. Click **Sync fork** on your fork of this repo (always before you start, and again after each new helper version).
 2. Edit only the files in `u3mp/helper-source/`.
 3. Open a **Pull Request**.
-4. The maintainer merges it, then builds and ships the next helper version.
+4. GitHub builds the helper from your branch (the `Helper` check), so you see at once whether it compiles and fits.
+5. The maintainer merges it, then ships the next helper version (also built on GitHub).
+
+**What the GitHub build gives you:**
+
+- **You find out yourself whether your change builds.** The `Helper` check compiles and links the whole helper
+  from your branch, with the maintainer's exact compiler version (LLVM 22), and runs every check of the real build:
+  compile and link errors, the size limit of each helper region, the helper's entry point, and the reserved area in
+  region C (the X window). A red check shows the error in its log. No game, no private files and nothing to install
+  are needed.
+- **You can play your change before it is merged.** The check keeps the built helper as a download (`helper-build`
+  on the check's run page, under Artifacts). It holds a folder `v<version>` with `link.json` and `build.json`: put it
+  into your launcher's `u3mp/patcher/build/` folder (launcher 0.86.083 or later), and the launcher offers the
+  multiplayer update. The import makes the helper's image from your own game, as for any release. To go back to the
+  official helper, delete that folder again and take the update the launcher then offers.
+- **The same source gives the same helper.** The build is reproducible: the check's helper is byte for byte the one
+  the maintainer ships from the same source. Anyone can check that a released helper comes from the public code.
+- **You can build it on your own PC too:** `bash u3mp/helper-source/tools/ci_build_helper.sh <empty work folder>`
+  with LLVM 22 (`clang`, `clang++`, `ld.lld`) on the `PATH`, on Windows (MSYS2 CLANG64), Linux or macOS. The new
+  build folder is in `<work folder>/out`.
 
 **How nobody gets in each other's way:**
 
-- **Never change a version number or build anything.** Only the maintainer does that, once per batch of rows.
+- **Never change a version number or commit a build.** Only the maintainer makes helper versions, once per batch of
+  rows (the `Helper` workflow, run by hand on `main`).
 - **Write only in your own marked spots** (between the "contributor" marker lines, details below). The maintainer
   writes only at the very end of `u3x_fixes.cpp`, so two people never change the same lines.
 - **Port only the rows assigned to you** in the current split file, so two people never work on the same function.
@@ -140,8 +176,8 @@ The details:
 - Never change a helper version: no new or renamed `u3mp/patcher/build/v*` folder, no `build.json`, no version
   number anywhere. The maintainer merges the open helper PRs, then makes **one** new helper version per batch.
 - Never commit a built helper or anything generated: not `profile-helper.bin`, and no generated block at the end of `u3_lan_profiles.cpp` (from the line `u3x (C++): generated from
-  u3x_fixes.cpp` to the end of the file). The maintainer's build adds that block locally; it is not published, and
-  the file here ends with a note where it goes.
+  u3x_fixes.cpp` to the end of the file). Every build adds that block in its own work folder; it is not published,
+  and the file here ends with a note where it goes.
 
 **Write only in your own places.**
 - New C++ goes into `u3x_fixes.cpp` between `===== contributor section =====` and
@@ -160,8 +196,8 @@ The details:
 2. Port the rows. The old-versus-new tests that used to be in `u3mp/helper-source/tests/` are retired (see the
    [helper source README](u3mp/helper-source/README.md)); the group tests are maintainer-only, and the maintainer
    runs them on your change.
-3. Open the PR with the rows you ported. The maintainer reviews, merges, builds, checks it in
-   the game and ships the next helper version with it.
+3. Open the PR with the rows you ported, and check that its `Helper` check is green (fix what its log shows). The
+   maintainer reviews, merges, checks it in the game and ships the next helper version with it.
 4. After a new helper version ships, update your branch from `main` (`git pull --rebase` on your branch) before you
    continue. Your sections and wrappers carry over.
 
@@ -171,9 +207,9 @@ Copy this into every pull request (the PR template already has it) and tick ever
 not merged.
 
 ```markdown
-- [ ] 1. No game files or game-derived data, no decryption / dumping / download help, no copied game code (only
-      short patterns to find a patch site), no keys or secrets, only code I may share (credits and licenses kept),
-      nothing commercial.
+- [ ] 1. No game files or game-derived data, no piracy / licence-bypass / dumping / download help, local processing only
+      within CONTRIBUTING's limits, no copied game code (only short patterns to find a patch site), no keys or
+      secrets, only code I may share (credits and licenses kept), nothing commercial.
 - [ ] 2. No community server addresses (IP or host names) anywhere, including logs and screenshots.
 - [ ] 3. One focused change from my fork, rebased on the latest `main`; the problem, how to reproduce it, what I
       changed and how I tested it are described below.

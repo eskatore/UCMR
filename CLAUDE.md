@@ -36,6 +36,12 @@ version, never touch the generated block at the end of `u3_lan_profiles.cpp`, wr
 and port only the rows assigned to you (see AGENTS.md, "Helper source: several people at once", and CONTRIBUTING.md,
 section 7).
 
+Maintainer's agent: when a merged fix changes `u3mp/helper-source/`, start the new helper build yourself, without being
+asked: run the `Helper` workflow on main, then open and merge (when green) the pull request for the `helper-v<new>`
+branch it pushes; once per batch, after the last helper pull request. Never tag a release with helper-source changes
+that no helper build contains, and never build when the helper source has not changed (AGENTS.md, "A fix that needs a
+new helper: build it right away").
+
 ## Portable code: Windows, Linux and macOS, x86-64 and arm64
 
 Write code that can be compiled on Windows, Linux (all distributions) and macOS, on x86-64 and on arm64. Every fix

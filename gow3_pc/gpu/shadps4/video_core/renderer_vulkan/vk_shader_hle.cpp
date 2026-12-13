@@ -28,6 +28,57 @@ namespace Vulkan {
 
 static constexpr u64 COPY_SHADER_HASH = 0xfefebf9f;
 
+// LOCAL DIAGNOSTIC (not for the PR): with GOW3_COPY_SITES=1, prints every 5 s how the copy
+// shader's batches were executed: by the compute multi-copy, or by vkCmdCopyBuffer because the
+// batch had fewer than 8 copies or a copy that is not dword-aligned.
+static void NoteCopyBatch(bool first_of_dispatch, bool multi, std::span<const vk::BufferCopy> copies) {
+    static const bool on = [] {
+        const char* env = std::getenv("GOW3_COPY_SITES");
+        return env && env[0] == '1';
+    }();
+    if (!on) {
+        return;
+    }
+    struct Counts {
+        u64 dispatches = 0, batches = 0, multi = 0, multi_copies = 0, small = 0, small_copies = 0,
+            unaligned = 0, unaligned_copies = 0, fallback_bytes = 0;
+    };
+    static Counts c;
+    static auto last = std::chrono::steady_clock::now();
+    c.dispatches += first_of_dispatch;
+    ++c.batches;
+    if (multi) {
+        ++c.multi;
+        c.multi_copies += copies.size();
+    } else {
+        bool aligned = true;
+        for (const auto& copy : copies) {
+            aligned &= ((copy.srcOffset | copy.dstOffset | copy.size) & 3) == 0;
+            c.fallback_bytes += copy.size;
+        }
+        if (copies.size() < 8) {
+            ++c.small;
+            c.small_copies += copies.size();
+        } else if (!aligned) {
+            ++c.unaligned;
+            c.unaligned_copies += copies.size();
+        }
+    }
+    if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds{5}) {
+        last = now;
+        std::printf("Copy shader batches (5 s): %llu dispatches, %llu batches; multi-copy %llu (%llu copies); "
+                    "vkCmdCopyBuffer: under 8 copies %llu (%llu copies), not dword-aligned %llu (%llu "
+                    "copies), %llu KB\n",
+                    (unsigned long long)c.dispatches, (unsigned long long)c.batches,
+                    (unsigned long long)c.multi, (unsigned long long)c.multi_copies,
+                    (unsigned long long)c.small, (unsigned long long)c.small_copies,
+                    (unsigned long long)c.unaligned, (unsigned long long)c.unaligned_copies,
+                    (unsigned long long)(c.fallback_bytes >> 10));
+        std::fflush(stdout);
+        c = {};
+    }
+}
+
 // gow3: the copy shader runs ~57 times per frame with ~1024 small ranges each. As one
 // vkCmdCopyBuffer with that many regions it cost ~37 ns of GPU time per range (~2.1 ms per
 // frame) plus the recording; buffer_multi_copy.comp copies all ranges in one dispatch.
@@ -238,7 +289,9 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         // Execute buffer copies.
         LOG_TRACE(Render_Vulkan, "HLE buffer copy: src_size = {}, dst_size = {}",
                   src_offset_max - src_offset_min, dst_offset_max - dst_offset_min);
-        if (!MultiCopy(rasterizer, src_buf, dst_buf, vk_copies)) {
+        const bool multi = MultiCopy(rasterizer, src_buf, dst_buf, vk_copies);
+        NoteCopyBatch(batch_start == 0, multi, vk_copies);
+        if (!multi) {
             runtime.CopyBuffer(src_buf, dst_buf, vk_copies);
         }
         batch_start = batch_end;

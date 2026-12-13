@@ -112,13 +112,17 @@ reasons.
 - Launcher: `launcher-qt/native/` (the core, pages, updates, game setup); the window is the rest of `launcher-qt/` (Qt).
 - Game runtime and tests: `gow3_pc/` (build with ninja; see its README).
 - New import or recipe steps: a C++ tool built with the launcher, run by the recipe like any other step.
+- Console package makers: `u3mp/ps4pkg-source/` and `u3mp/ps3pkg-source/` (the PS3 network layer in its `ppu/`). The
+  package builds ship the committed `u3mp/patcher/ps3pkg/ps3net.bin` and do not build it: a change under `ppu/`
+  rebuilds the layer and commits that file in the same pull request (`u3mp/docs/CONSOLE-PACKAGE-MAKERS.md`).
 
 ## Helper source: several people at once
 
 The Uncharted 3 helper's source is `u3mp/helper-source/` (see CONTRIBUTING.md, section 7).
 
 In short: the contributor syncs their fork, edits only `u3mp/helper-source/`, and opens a pull request; the
-maintainer merges it, builds and ships the next helper version. Nobody else changes a version number or builds. Each
+maintainer merges it, builds and ships the next helper version (on GitHub: the `Helper` workflow, run by hand on
+main, see `u3mp/helper-source/README.md`). Nobody else changes a version number or builds. Each
 person writes only in their own marked spots and ports only the rows assigned to them, so changes never collide.
 When you work for a contributor:
 
@@ -133,6 +137,23 @@ When you work for a contributor:
   lines after an end marker. The maintainer's agent appends only at the very end of `u3x_fixes.cpp`.
 - **Port only the rows assigned to your contributor.** The old-versus-new tests (`tests/`) are retired; the group
   tests are maintainer-only.
+
+## A fix that needs a new helper: build it right away (maintainer)
+
+- **A change needs a new helper** when it changes `u3mp/helper-source/` (`u3x_fixes.cpp`, `u3_lan_profiles.cpp` and
+  its `.inc` files) or anything else the `Helper` workflow builds into the helper. Changes to the runtime, the
+  launcher, the import steps or the importer's image patches do not.
+- **The maintainer's agent starts the build itself, without being asked.** As soon as the pull requests that change
+  the helper source are merged, it runs the `Helper` workflow on main (by hand or through the API; see
+  `u3mp/helper-source/README.md`), then opens the pull request for the branch the workflow pushes (`helper-v<new>`)
+  and merges it when all checks are green. In a batch of fixes, build once, after the last helper pull request is
+  merged.
+- **A release never ships helper-source changes without their helper.** Before tagging, `git log <commit of the
+  latest helper build>..main -- u3mp/helper-source` must be empty.
+- **No helper-source change since the last helper build: no build.** The result would be the same helper.
+- **A change that needs a new image hook or stub** (a new flag in `u3_helper_build`'s `version_options`) cannot be
+  relinked on GitHub; the maintainer builds that one with the game (README, "Built on GitHub").
+- Contributors still never make a helper version (section above).
 
 ## Agent tools: context-mode and caveman lite, always on
 

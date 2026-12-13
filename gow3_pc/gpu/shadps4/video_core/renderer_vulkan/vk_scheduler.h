@@ -751,9 +751,14 @@ public:
     /// recording this first waits until all commands passed to Record() are recorded, then
     /// records directly (Record() included, so callers may mix both) until the next
     /// KickRecording() or submission.
-    [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+    [[gnu::noinline]] vk::CommandBuffer CommandBuffer(
+        std::source_location loc = std::source_location::current()) {
         if (has_held_barrier) {
             RecordHeldBarrier(); // the caller may record anything
+        }
+        if (record_serial == dispatch_serial && !dispatch_commands) { // LOCAL DIAGNOSTIC
+            run_break_site = loc;
+            run_break_valid = true;
         }
         ++record_serial; // the caller may record anything (RecordSerial)
         if (recording_threaded && !direct_mode) {
@@ -775,10 +780,38 @@ public:
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
+    /// gow3 13 Dec 2026 (Mac performance): runs `func` on the recording thread in order with the
+    /// commands, for work that records no Vulkan command (guest memory copies, deferred fence
+    /// signals). Unlike Record() it neither writes a held compute barrier nor ends a run of
+    /// dispatches (RecordSerial), so the barriers between those dispatches stay held.
     template <typename Func>
-    void Record(Func&& func) {
+    void RecordCpuWork(Func&& func) {
+        if (!recording_threaded || direct_mode) {
+            func(current_cmdbuf);
+            return;
+        }
+        if (Gow3Toggle::Disabled(Gow3Toggle::ThreadedRecording)) {
+            SyncRecording();
+            direct_mode = true;
+            func(current_cmdbuf);
+            return;
+        }
+        if (!record_chunk->Push(std::forward<Func>(func))) {
+            full_chunks.push_back(std::move(record_chunk));
+            record_chunk = AcquireChunk();
+            const bool pushed = record_chunk->Push(std::forward<Func>(func));
+            ASSERT(pushed);
+        }
+    }
+
+    template <typename Func>
+    void Record(Func&& func, std::source_location loc = std::source_location::current()) {
         if (has_held_barrier && !dispatch_commands) [[unlikely]] {
             RecordHeldBarrier();
+        }
+        if (record_serial == dispatch_serial && !dispatch_commands) { // LOCAL DIAGNOSTIC
+            run_break_site = loc;
+            run_break_valid = true;
         }
         ++record_serial;
         if (!recording_threaded || direct_mode) {
@@ -824,8 +857,13 @@ public:
     /// On for MoltenVK only (other drivers need the barrier between the dispatches);
     /// GOW3_HOLD_COMPUTE_BARRIERS=0: off, =1: on for every driver (tests of the command order).
     [[nodiscard]] bool CanHoldComputeBarrier(u64 first_access_serial) const noexcept {
-        return hold_compute_barriers && record_serial == dispatch_serial &&
-               first_access_serial > run_serial;
+        return hold_compute_barriers && InDispatchRun() && first_access_serial > run_serial;
+    }
+
+    /// Nothing but dispatches and their own commands was recorded since the run of dispatches began:
+    /// under MoltenVK their compute encoder is still open.
+    [[nodiscard]] bool InDispatchRun() const noexcept {
+        return record_serial == dispatch_serial;
     }
 
     /// Holds `barrier` (CanHoldComputeBarrier() was true), merged with one already held.
@@ -942,7 +980,7 @@ public:
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
     template <typename Func>
     void RecordHostCopy(Func&& copy) {
-        Record([copy = std::forward<Func>(copy), this,
+        RecordCpuWork([copy = std::forward<Func>(copy), this,
                 seq = ++host_copies_issued](vk::CommandBuffer) {
             copy();
             host_copies_done.store(seq, std::memory_order_release);
@@ -1133,8 +1171,19 @@ private:
     /// recorded since.
     void RecordHeldBarrier();
     bool hold_compute_barriers = false;
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_CB_LEAD_FILL=1 starts every command buffer with a
+    // 4-byte fill (one tiny compute encoder on MoltenVK), to see whether a fixed cost sits on the
+    // first encoder of a command buffer.
+    bool cb_lead_fill = false;
+    vk::Buffer lead_buffer{};
     bool has_held_barrier = false;
     bool dispatch_commands = false;
+public:
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_RUN_BREAK_LOG=1, the first Record() or
+    // CommandBuffer() call after a dispatch that was not one of a dispatch's own commands.
+    std::source_location run_break_site{};
+    bool run_break_valid = false;
+private:
     u64 dispatch_serial = ~0ULL;
     u64 run_serial = ~0ULL; ///< record_serial before the first command of the current run
     u64 bind_begin_serial = 0, bind_end_serial = ~0ULL; ///< the last dispatch's descriptor commands

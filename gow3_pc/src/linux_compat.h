@@ -29,10 +29,13 @@ static inline int gettid(void) { return (int)pthread_mach_thread_np(pthread_self
 // whose writes never raise SIGPIPE. pipe2 with O_CLOEXEC is pipe plus FD_CLOEXEC on both ends; a socket's
 // SOCK_CLOEXEC has no macOS flag (the programs the runtime starts close every other descriptor themselves);
 // MSG_NOSIGNAL is the process ignoring SIGPIPE (probe.cpp main), so such a write fails with EPIPE, as on Linux.
+// The macOS 27 SDK declares a pipe2 of its own, available only from macOS 27 on; the runtime still runs on older
+// systems, so it keeps this one under its own name and points pipe2 at it after <unistd.h>.
 #define GOW3_HAVE_PIPE2 1
 #include <fcntl.h>
 #include <unistd.h>
-static inline int pipe2(int fd[2], int flags) {
+#define pipe2 gow3_pipe2
+static inline int gow3_pipe2(int fd[2], int flags) {
     if (pipe(fd) != 0) return -1;
     if (flags & O_CLOEXEC) {
         fcntl(fd[0], F_SETFD, FD_CLOEXEC);

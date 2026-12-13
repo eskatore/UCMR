@@ -161,6 +161,8 @@ private:
     u32 access_epoch = 1;
     /// gow3 12 Dec 2026: the scheduler's record serial at the first access since the last barrier.
     u64 first_access_serial = 0;
+    /// FlushBarriers() runs for FlushBarriersForDispatch(), which counted the barrier already.
+    bool flushing_for_dispatch = false;
 };
 
 } // namespace Vulkan

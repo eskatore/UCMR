@@ -3420,6 +3420,40 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
     const u32 max_count = indirect.max_count;
+    { // LOCAL DIAGNOSTIC (not for the PR): GOW3_INDIRECT_LOG=1 prints the shape of every 128th
+      // indirect draw; GOW3_SKIP_INDIRECT=1 drops all indirect draws, =2 only tessellated ones.
+        static const bool log = [] {
+            const char* env = std::getenv("GOW3_INDIRECT_LOG");
+            return env && env[0] == '1';
+        }();
+        static const int skip = [] {
+            const char* env = std::getenv("GOW3_SKIP_INDIRECT");
+            return env ? std::atoi(env) : 0;
+        }();
+        static u64 seen = 0;
+        const auto prim = pipeline->GetGraphicsKey().prim_type;
+        const bool tess = prim == AmdGpu::PrimitiveType::QuadList ||
+                          prim == AmdGpu::PrimitiveType::RectList ||
+                          prim == AmdGpu::PrimitiveType::PatchPrimitive;
+        if (log && (seen++ % 128) == 0) {
+            const auto& regs = Regs();
+            const auto* vs = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+            const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            const u32* args = reinterpret_cast<const u32*>(indirect.args);
+            const u32 count = count_address ? *reinterpret_cast<const u32*>(count_address) : 0;
+            std::printf("Indirect draw: vs %08x ps %08x prim %u tess %d indexed %d index16 %d "
+                        "num_indices %u count@%d=%u max %u stride %u args %u %u %u %u %u\n",
+                        u32(vs ? vs->pgm_hash : 0), u32(ps ? ps->pgm_hash : 0), u32(prim),
+                        int(tess), int(is_indexed),
+                        int(regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16),
+                        regs.num_indices, int(count_address != 0), count, max_count, stride,
+                        args[0], args[1], args[2], args[3], stride > 16 ? args[4] : 0);
+            std::fflush(stdout);
+        }
+        if (skip == 1 || (skip == 2 && tess)) {
+            return;
+        }
+    }
 
     // Indirect arguments may be GPU-written: leave these draws on camera fallback.
     motion_draw = false;
@@ -3780,6 +3814,9 @@ void ReportEffectDispatches() {
 }
 } // namespace
 
+extern std::atomic<int> g_copy_log_left;     // LOCAL DIAGNOSTIC (vk_runtime.cpp)
+extern std::atomic<u64> g_copy_after_effect; // LOCAL DIAGNOSTIC (vk_runtime.cpp)
+
 void Rasterizer::NoteEffectDispatch(const Shader::Info& cs, u32 groups) {
     static const bool enabled = [] {
         const char* env = std::getenv("GOW3_EFFECT_DISPATCH_LOG");
@@ -3888,6 +3925,108 @@ void Rasterizer::NoteEffectDispatch(const Shader::Info& cs, u32 groups) {
                                     static_cast<unsigned long long>(entry.over_64));
                 entry = {};
             }
+            std::fwrite(text.data(), 1, text.size(), stdout);
+            std::fflush(stdout);
+        }
+    }
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_EFFECT_RANGE_SCAN=1 checks, per effect dispatch, whether
+    // the per-vertex (count, offset) pairs and the bone indices they select stay inside buffers 3 and
+    // 4 as bound. A read past a bound range is clamped on PC drivers; on an Apple GPU it may not be.
+    static const bool range_scan = [] {
+        const char* env = std::getenv("GOW3_EFFECT_RANGE_SCAN");
+        return env && env[0] == '1';
+    }();
+    if (range_scan && d.base && stride >= 8 && cs.buffers.size() > 4) {
+        static u64 range_dispatches = 0;
+        static u64 worst_end = 0, worst_bone = 0, ends_out = 0, bones_out = 0, unmapped = 0;
+        static u32 b3_records = 0, b4_records = 0, b4_stride = 0, last_vertices = 0, last_groups = 0;
+        const auto b3 = cs.buffers[3].GetSharp(cs);
+        const auto b4 = cs.buffers[4].GetSharp(cs);
+        const u32 entries = std::min<u32>(std::min<u32>(d.vertices, d.num_records), 1u << 16);
+        b3_records = b3.num_records;
+        b4_records = b4.num_records;
+        b4_stride = b4.GetStride();
+        last_vertices = d.vertices;
+        last_groups = d.groups;
+        const u32 b3_stride = b3.GetStride() ? b3.GetStride() : 4;
+        if (entries && IsMapped(d.base, u64(entries) * stride)) {
+            std::vector<u8> pairs(u64(entries) * stride);
+            memory->CopySparseMemory(d.base, pairs.data(), u64(entries - 1) * stride + 8);
+            std::vector<u32> bones;
+            for (u32 v = 0; v < entries; ++v) {
+                u32 count = 0, offset = 0;
+                std::memcpy(&count, pairs.data() + u64(v) * stride, 4);
+                std::memcpy(&offset, pairs.data() + u64(v) * stride + 4, 4);
+                const u64 end = u64(offset) + std::min<u32>(count, 64);
+                worst_end = std::max(worst_end, end);
+                if (b3_stride == 4 && end > b3.num_records) {
+                    ++ends_out;
+                    continue;
+                }
+                const u32 take = std::min<u32>(count, 64);
+                if (!take) continue;
+                const VAddr at = b3.base_address + u64(offset) * b3_stride;
+                if (!IsMapped(at, u64(take) * 4)) {
+                    ++unmapped;
+                    continue;
+                }
+                bones.resize(take);
+                memory->CopySparseMemory(at, reinterpret_cast<u8*>(bones.data()), u64(take) * 4);
+                for (u32 bone : bones) {
+                    worst_bone = std::max<u64>(worst_bone, bone);
+                    // three 16-byte loads per influence (a 3x4 matrix); the index unit is not known
+                    // here, so the check is against both readings: records and records/3
+                    if (b4.num_records && bone >= b4.num_records) ++bones_out;
+                }
+            }
+        }
+        if (++range_dispatches % 512 == 0) {
+            std::printf("Effect ranges (GOW3_EFFECT_RANGE_SCAN): last cs %08llx, %u vertices, %u groups; "
+                        "largest offset+count %llu vs buffer 3 records %u (stride %u); largest bone "
+                        "value %llu vs buffer 4 records %u (stride %u); ends outside %llu, bones outside "
+                        "%llu, unmapped %llu (512 dispatches)\n",
+                        static_cast<unsigned long long>(d.hash), last_vertices, last_groups,
+                        static_cast<unsigned long long>(worst_end), b3_records, b3_stride,
+                        static_cast<unsigned long long>(worst_bone), b4_records, b4_stride,
+                        static_cast<unsigned long long>(ends_out),
+                        static_cast<unsigned long long>(bones_out),
+                        static_cast<unsigned long long>(unmapped));
+            std::fflush(stdout);
+            worst_end = worst_bone = ends_out = bones_out = unmapped = 0;
+        }
+    }
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_EFFECT_TRACE_TRIGGER=<file>: once the file exists it is
+    // removed and the next 120 effect dispatches are listed with their groups, vertex count and the
+    // base and size of every buffer they bind.
+    {
+        static const char* trace_trigger = std::getenv("GOW3_EFFECT_TRACE_TRIGGER");
+        static int trace_left = 0;
+        static u64 trace_polls = 0;
+        if (trace_trigger && trace_left == 0 && (++trace_polls % 64) == 0 &&
+            std::filesystem::exists(trace_trigger)) {
+            std::error_code ec;
+            std::filesystem::remove(trace_trigger, ec);
+            trace_left = 120;
+            g_copy_log_left.store(600); // LOCAL DIAGNOSTIC: list the copies meanwhile too
+        }
+        if (trace_left > 0) {
+            --trace_left;
+            std::string text = fmt::format("Effect trace: cs {:08x} groups {} vertices {} |",
+                                           static_cast<unsigned long long>(cs.pgm_hash), groups,
+                                           d.vertices);
+            for (u32 i = 0; i < cs.buffers.size() && i < 8; ++i) {
+                const auto& desc = cs.buffers[i];
+                if (desc.IsSpecial()) {
+                    text += fmt::format(" b{} special", i);
+                    continue;
+                }
+                const auto s = desc.GetSharp(cs);
+                text += fmt::format(" b{}{} {:#x}+{} ({}x{})", i, desc.is_written ? "w" : "",
+                                    static_cast<unsigned long long>(s.base_address),
+                                    static_cast<unsigned long long>(s.GetSize()), s.num_records,
+                                    s.GetStride());
+            }
+            text += '\n';
             std::fwrite(text.data(), 1, text.size(), stdout);
             std::fflush(stdout);
         }
@@ -4080,6 +4219,35 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // GOW3_VK_MARKERS=1: each dispatch carries its shader and its workgroup counts as a debug
     // label, so a GPU trace (Instruments on a Mac, RenderDoc) names the dispatch it shows.
     const auto label = DispatchLabel(cs.pgm_hash, groups_x, dim_y, dim_z);
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_DOUBLE_DISPATCH=<hex shader hash> records that shader's
+    // dispatch twice, with a 4-byte buffer update (a blit encoder on MoltenVK) between, so a GPU trace
+    // shows whether the second run is as long as the first.
+    static const u64 double_hash = [] {
+        const char* env = std::getenv("GOW3_DOUBLE_DISPATCH");
+        return env ? std::strtoull(env, nullptr, 16) : 0ULL;
+    }();
+    static vk::Buffer double_gap = [this] {
+        if (!double_hash) return vk::Buffer{};
+        const vk::Device device = instance.GetDevice();
+        auto [result, buffer] = device.createBuffer(
+            vk::BufferCreateInfo{.size = 16, .usage = vk::BufferUsageFlagBits::eTransferDst});
+        const auto needs = device.getBufferMemoryRequirements(buffer);
+        u32 type = 0;
+        while (type < 32 && !(needs.memoryTypeBits & (1u << type))) ++type;
+        auto [memory_result, memory] = device.allocateMemory(
+            vk::MemoryAllocateInfo{.allocationSize = needs.size, .memoryTypeIndex = type});
+        if (result != vk::Result::eSuccess || memory_result != vk::Result::eSuccess ||
+            device.bindBufferMemory(buffer, memory, 0) != vk::Result::eSuccess) {
+            return vk::Buffer{};
+        }
+        return buffer;
+    }();
+    const bool twice = double_gap && cs.pgm_hash == double_hash;
+    auto label2 = label;
+    if (twice && label2[0]) {
+        const size_t len = std::strlen(label2.data());
+        fmt::format_to_n(label2.data() + len, label2.size() - 1 - len, " second");
+    }
     const bool bound = skip_rebind && handle == bound_compute_pipeline &&
                        serial_before_bind == bound_compute_serial &&
                        scheduler.RecordSerial() == serial_after_bind &&
@@ -4100,6 +4268,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             if (label[0]) {
                 cmdbuf.endDebugUtilsLabelEXT();
             }
+            if (twice) { // LOCAL DIAGNOSTIC: see GOW3_DOUBLE_DISPATCH
+                const u32 zero = 0;
+                cmdbuf.updateBuffer(double_gap, 0, 4, &zero);
+                if (label2[0]) cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = label2.data()});
+                cmdbuf.dispatch(groups_x, dim_y, dim_z);
+                if (label2[0]) cmdbuf.endDebugUtilsLabelEXT();
+            }
             if (full_barrier) {
                 RecordFullBarrier(cmdbuf);
             }
@@ -4107,6 +4282,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     }
     bound_compute_pipeline = handle;
     bound_compute_serial = scheduler.RecordSerial();
+    g_copy_after_effect.store(Shader::IsEffectShader(cs.pgm_hash) ? cs.pgm_hash : 0); // LOCAL DIAGNOSTIC
     for (const auto& peek : cloth_peeks) {
         if (peek.written) {
             buffer_cache.PeekGpuBuffer(peek.buffer, peek.buffer_offset, peek.address, peek.size, peek.shader,
@@ -4260,7 +4436,13 @@ void Rasterizer::OnSubmit() {
     memory->CheckCopiedSources();
     CheckSrtWalks();
     CheckScalarCopySources();
-    if (fault_process_pending) {
+    // LOCAL DIAGNOSTIC (not for the PR): GOW3_FAULT_SKIP=1 never processes the fault buffer (test
+    // of where a GPU stall sits only; pages the GPU missed are not fetched).
+    static const bool fault_skip = [] {
+        const char* env = std::getenv("GOW3_FAULT_SKIP");
+        return env && env[0] == '1';
+    }();
+    if (fault_process_pending && !fault_skip) {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
     }
