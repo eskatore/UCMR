@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
@@ -47,6 +49,8 @@ bool MultiwaveLdsBarriers(u64 pgm_hash);
 /// (effect_loop_clamp_pass.cpp); EffectLoopClamp tells whether a shader gets it (cache names).
 void EffectLoopClampPass(IR::Program& program);
 bool EffectLoopClamp(u64 pgm_hash);
+/// The part of a cached shader binary name that tells how its loops were clamped.
+std::string EffectLoopClampName(u64 pgm_hash);
 /// gow3 28 Nov 2026: compute shaders' LDS accesses follow the PS4's bounds rule (reads past the
 /// allocation give 0, writes there are dropped; lds_bounds_pass.cpp). LdsBounds tells whether a
 /// compute shader gets it (cache names).

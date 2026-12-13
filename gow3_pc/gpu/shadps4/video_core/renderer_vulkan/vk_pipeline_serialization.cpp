@@ -55,7 +55,7 @@ static std::string ShaderBinaryName(u64 pgm_hash, size_t perm_idx, bool compute)
     // gow3 5 Nov 2026: split workgroups (Shader::WorkgroupSplit) have their own names too.
     return fmt::format("{:#018x}_{}{}{}{}{}{}", pgm_hash, perm_idx,
                        Shader::Optimization::MultiwaveLdsBarriers(pgm_hash) ? "_lds4" : "",
-                       Shader::Optimization::EffectLoopClamp(pgm_hash) ? "_lc1" : "",
+                       Shader::Optimization::EffectLoopClampName(pgm_hash),
                        Shader::WorkgroupSplitListed(pgm_hash)
                            ? fmt::format("_ws{}", Shader::WorkgroupSplitHostSize())
                            : std::string{},

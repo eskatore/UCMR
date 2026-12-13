@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 #include "shader_recompiler/info.h"
@@ -27,6 +28,29 @@ namespace Shader::Optimization {
 // GOW3_TEST_EFFECT_LOOP_COUNT=<n> (tests only): every count is raised to at least n first (with
 // the clamp off, a large n reproduces the hang; with it on, the dispatch stays short).
 constexpr u32 MaxEffectLoopCount = 4096;
+
+// gow3 13 Dec 2026 (test switch): GOW3_EFFECT_LOOP_MAX=<n> clamps to n in place of 4096. On an Apple
+// GPU under MoltenVK one cs 0c936dd6 dispatch a frame was measured at a flat 4.4 ms whatever the
+// workgroup size, which fits one thread running its loop up to the clamp; a lower n shows whether
+// that is the cause. Shaders built with another value have their own cache names.
+u32 EffectLoopMax() {
+    static const u32 value = [] {
+        const char* env = std::getenv("GOW3_EFFECT_LOOP_MAX");
+        const u32 n = env ? static_cast<u32>(std::strtoul(env, nullptr, 0)) : 0u;
+        return n ? n : MaxEffectLoopCount;
+    }();
+    return value;
+}
+
+std::string EffectLoopClampName(u64 pgm_hash) {
+    if (!EffectLoopClamp(pgm_hash)) {
+        return {};
+    }
+    if (IsEffectShader(pgm_hash) && EffectLoopMax() != MaxEffectLoopCount) {
+        return "_lcmax" + std::to_string(EffectLoopMax());
+    }
+    return "_lc1";
+}
 
 // gow3 5 Nov 2026 (Uncharted 3 chapters 2-3 device lost at the museum exit, GitHub #292 #295 #354
 // #328): pixel shader 689d1af9, a soft-shadow filter shared by the three games, loops over a line
@@ -163,7 +187,7 @@ void EffectLoopClampPass(IR::Program& program) {
                     bound = ir.IMax(bound, ir.Imm32(test), false);
                 }
                 if (clamp_on) {
-                    bound = ir.IMin(bound, ir.Imm32(MaxEffectLoopCount), false);
+                    bound = ir.IMin(bound, ir.Imm32(EffectLoopMax()), false);
                 }
                 for (const IR::Use& use : bounds) {
                     use.user->SetArg(use.operand, bound);
@@ -175,10 +199,11 @@ void EffectLoopClampPass(IR::Program& program) {
     static u32 reports = 0;
     if (reports < 8) {
         ++reports;
+        const std::string clamped = "clamped to " + std::to_string(EffectLoopMax());
         std::printf("GPU: effect shader %#llx: loop bound %s in %u place(s)%s "
-                    "(GOW3_EFFECT_LOOP_CLAMP)\n",
+                    "(GOW3_EFFECT_LOOP_CLAMP, GOW3_EFFECT_LOOP_MAX)\n",
                     static_cast<unsigned long long>(hash),
-                    clamp_on ? "clamped to 4096" : "NOT clamped", patched,
+                    clamp_on ? clamped.c_str() : "NOT clamped", patched,
                     TestEffectLoopCount() ? " [test count forced]" : "");
         std::fflush(stdout);
     }
