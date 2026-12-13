@@ -3823,6 +3823,75 @@ void Rasterizer::NoteEffectDispatch(const Shader::Info& cs, u32 groups) {
             d.max_count = std::max(d.max_count, value);
         }
     }
+    // gow3 13 Dec 2026 (test switch, off by default): GOW3_EFFECT_COUNT_SCAN=1 reads every count of
+    // the dispatch from guest memory, not only the first ones, and prints per shader, once per 4096
+    // effect dispatches: the largest count, the largest sum of counts of one dispatch (the loop
+    // passes the GPU runs for it) and the dispatches with a count over 64. On an Apple GPU one
+    // cs 0c936dd6 dispatch a frame was measured at a flat 4.4 ms; these numbers tell whether the
+    // counts the guest wrote explain it, or whether the GPU reads other values than these.
+    static const bool scan = [] {
+        const char* env = std::getenv("GOW3_EFFECT_COUNT_SCAN");
+        return env && env[0] == '1';
+    }();
+    if (scan && d.base && stride >= 8) {
+        struct Scan {
+            u64 hash, dispatches, over_64, largest_sum;
+            u32 largest_count, count_vertices, sum_vertices;
+        };
+        static std::array<Scan, 4> scans{};
+        static std::vector<u8> bytes;
+        static u64 scanned = 0;
+        const u32 entries = std::min<u32>(std::min<u32>(d.vertices, d.num_records), 1u << 16);
+        if (entries && IsMapped(d.base, u64(entries) * stride)) {
+            bytes.resize(u64(entries) * stride);
+            memory->CopySparseMemory(d.base, bytes.data(), u64(entries - 1) * stride + 4);
+            u32 largest = 0;
+            u64 sum = 0;
+            for (u32 v = 0; v < entries; ++v) {
+                u32 value = 0;
+                std::memcpy(&value, bytes.data() + u64(v) * stride, 4);
+                largest = std::max(largest, value);
+                sum += value;
+            }
+            for (Scan& entry : scans) {
+                if (entry.hash != d.hash && entry.hash != 0) {
+                    continue;
+                }
+                entry.hash = d.hash;
+                ++entry.dispatches;
+                entry.over_64 += largest > 64;
+                if (largest > entry.largest_count) {
+                    entry.largest_count = largest;
+                    entry.count_vertices = d.vertices;
+                }
+                if (sum > entry.largest_sum) {
+                    entry.largest_sum = sum;
+                    entry.sum_vertices = d.vertices;
+                }
+                break;
+            }
+        }
+        if (++scanned % 4096 == 0) {
+            std::string text;
+            for (Scan& entry : scans) {
+                if (!entry.hash) {
+                    continue;
+                }
+                text += fmt::format("Effect counts (GOW3_EFFECT_COUNT_SCAN): cs {:08x}: {} dispatches; largest "
+                                    "count {} (in a dispatch of {} vertices); largest sum of counts {} "
+                                    "({} vertices); {} dispatches with a count over 64\n",
+                                    static_cast<unsigned long long>(entry.hash),
+                                    static_cast<unsigned long long>(entry.dispatches),
+                                    entry.largest_count, entry.count_vertices,
+                                    static_cast<unsigned long long>(entry.largest_sum),
+                                    entry.sum_vertices,
+                                    static_cast<unsigned long long>(entry.over_64));
+                entry = {};
+            }
+            std::fwrite(text.data(), 1, text.size(), stdout);
+            std::fflush(stdout);
+        }
+    }
     const u64 sequence = g_effect_dispatch_count.load(std::memory_order_relaxed);
     d.sequence = sequence;
     g_effect_dispatches[sequence % g_effect_dispatches.size()] = d;
