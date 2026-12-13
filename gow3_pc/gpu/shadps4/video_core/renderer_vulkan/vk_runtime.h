@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <source_location>
+
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
@@ -48,8 +50,11 @@ public:
     void TickFrame();
     SceneTargets* scene_targets = nullptr;
 
+    /// `where` is the caller: with GOW3_VK_MARKERS=1 the copy carries a debug label that names
+    /// it ("copy <file>:<line> <n> regions <k> KB src <s> MB dst <d> MB").
     void CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
-                    std::span<const vk::BufferCopy> copies);
+                    std::span<const vk::BufferCopy> copies,
+                    std::source_location where = std::source_location::current());
 
     void FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32 value);
 

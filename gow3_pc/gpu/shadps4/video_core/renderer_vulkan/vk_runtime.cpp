@@ -1,4 +1,6 @@
+#include <array>
 #include <atomic>
+#include <string_view>
 #include <cstdio>
 #include <algorithm>
 #include <unordered_map>
@@ -7,6 +9,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/small_vector.hpp>
+#include <fmt/format.h>
+#include "core/emulator_settings.h"
 #include "gow3_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -132,7 +136,7 @@ void Runtime::TickFrame() {
 }
 
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
-                         std::span<const vk::BufferCopy> copies) {
+                         std::span<const vk::BufferCopy> copies, std::source_location where) {
     scheduler.EndRendering();
 
     // gow3: many regions (HLE copy shaders) are tracked as one bounding range per buffer:
@@ -169,9 +173,34 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         NoteBarrierStat(1, bytes);
     }
 
+    // GOW3_VK_MARKERS=1 (a test aid): each buffer copy names its caller, its regions and its
+    // size in a debug label, so a GPU trace (Instruments on a Mac, RenderDoc) says which copy
+    // it shows. Empty, and nothing extra recorded, without the switch.
+    std::array<char, 96> label{};
+    static const bool markers = EmulatorSettings.IsVkHostMarkersEnabled();
+    if (markers) {
+        u64 bytes = 0;
+        for (const auto& copy : copies) {
+            bytes += copy.size;
+        }
+        std::string_view file = where.file_name();
+        if (const auto slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
+            file.remove_prefix(slash + 1);
+        }
+        fmt::format_to_n(label.data(), label.size() - 1,
+                         "copy {}:{} {} regions {} KB src {} MB dst {} MB", file, where.line(),
+                         copies.size(), (bytes + 1023) >> 10, src->SizeBytes() >> 20,
+                         dst->SizeBytes() >> 20);
+    }
     scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
-                      regions = scheduler.RecordData(copies)](vk::CommandBuffer cmdbuf) {
+                      regions = scheduler.RecordData(copies), label](vk::CommandBuffer cmdbuf) {
+        if (label[0]) {
+            cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{.pLabelName = label.data()});
+        }
         cmdbuf.copyBuffer(src_handle, dst_handle, regions.size(), regions.data());
+        if (label[0]) {
+            cmdbuf.endDebugUtilsLabelEXT();
+        }
     });
 
     if (bounded) {
