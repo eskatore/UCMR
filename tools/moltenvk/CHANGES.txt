@@ -2,7 +2,7 @@ MoltenVK in this package: changed from Khronos's MoltenVK 1.4.2
 ================================================================
 
 libMoltenVK.dylib in this package is built from the source of MoltenVK 1.4.2
-(https://github.com/KhronosGroup/MoltenVK, tag v1.4.2, Apache License 2.0, see LICENSE beside this file) with six
+(https://github.com/KhronosGroup/MoltenVK, tag v1.4.2, Apache License 2.0, see LICENSE beside this file) with eight
 changes by the UCMR project. The changes are the .patch files beside this file; nothing else differs from Khronos's
 source. Number 4 is a change to SPIRV-Cross, the library MoltenVK uses to write its Metal shaders (Apache License 2.0).
 tools/build_moltenvk.sh in the UCMR repository builds it. The Git revision the library reports
@@ -136,3 +136,27 @@ Why
   the start of a game. MoltenVK compiled every library in it during that load. That is quick only while macOS still has
   the compiled libraries in its own shader cache. After a cleaning tool or a macOS update has emptied that cache, the
   load had to compile thousands of libraries one after the other while the window stayed black.
+
+
+8. commit-while-encoding.patch
+
+The changed files
+  MoltenVK/MoltenVK/Commands/MVKCmdDebug.mm
+  MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+  MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+  MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+  MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
+  MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+
+What the change does
+  When the commands of a queue submission have been encoded for 0.2 ms and the GPU has at most one command buffer left
+  to work on, the Metal command buffer is committed as it is and the rest goes into a new one. This happens only
+  between two commands, where no Metal encoder, no render pass and no debug group is open and no GPU counter samples
+  are being taken. The parts are enqueued in order, the Metal fences that stand for Vulkan's pipeline barriers reach
+  across them, and only the last part signals the submission's semaphores and fence.
+
+Why
+  Metal starts a command buffer only once it is committed, and MoltenVK committed it after the last command of the
+  submission. Encoding a large submission takes milliseconds, and the GPU, done with its earlier work, waited for
+  all of it although most of it was encoded long before. In a story chapter of Uncharted 3 the GPU was idle for a
+  fifth of the time, two thirds of that while its next work was being encoded.

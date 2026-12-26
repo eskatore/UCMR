@@ -1,0 +1,172 @@
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCmdDebug.mm b/MoltenVK/MoltenVK/Commands/MVKCmdDebug.mm
+index 9936a2e..fe79a78 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdDebug.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdDebug.mm
+@@ -47,6 +47,7 @@
+ 		[mtlCmdEnc pushDebugGroup: _markerName];
+ 	} else {
+ 		[cmdEncoder->_mtlCmdBuffer pushDebugGroup: _markerName];
++		cmdEncoder->_pEncodingContext->debugGroupDepth++;
+ 	}
+ }
+ 
+@@ -64,6 +65,7 @@
+ 		[mtlCmdEnc popDebugGroup];
+ 	} else {
+ 		[cmdEncoder->_mtlCmdBuffer popDebugGroup];
++		if (cmdEncoder->_pEncodingContext->debugGroupDepth) { cmdEncoder->_pEncodingContext->debugGroupDepth--; }
+ 	}
+ }
+ 
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+index 76ca788..1a703de 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.h
+@@ -54,6 +54,10 @@ struct BarrierFenceSlots {
+ 
+ /** Context for tracking information across multiple encodings. */
+ typedef struct MVKCommandEncodingContext {
++	// UCMR (changed from MoltenVK 1.4.2, tools/moltenvk/commit-while-encoding.patch): the submission
++	// whose MTLCommandBuffer is encoded, null when it is encoded ahead of the submission (prefilling).
++	MVKQueueCommandBufferSubmission* submission = nullptr;
++	uint32_t debugGroupDepth = 0;	// Debug groups that are open on the MTLCommandBuffer
+ 	uint32_t firstVisibilityResultOffsetInRenderPass = 0;
+ 	MVKVisibilityBuffer visibilityResultBuffer;
+ 	BarrierFenceSlots fenceSlots;
+@@ -488,6 +492,7 @@ public:
+ 	MVKCommandBuffer* _cmdBuffer;
+ 
+ 	/** The current Metal command buffer. */
++	void commitEncodedWork();
+ 	id<MTLCommandBuffer> _mtlCmdBuffer;
+ 
+ 	/** The current Metal render encoder. */
+diff --git a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+index 624d490..09dda69 100644
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandBuffer.mm
+@@ -466,9 +466,24 @@
+         } else {
+             command = command->_next;
+         }
++        if (command && !_mtlRenderEncoder && !_mtlComputeEncoder && !_mtlBlitEncoder) { commitEncodedWork(); }
+     }
+ }
+ 
++// UCMR (changed from MoltenVK 1.4.2, tools/moltenvk/commit-while-encoding.patch):
++// lets the GPU start on what is encoded so far, see MVKQueueCommandBufferSubmission::commitEncodedWork().
++// Not inside a (suspended) renderpass or a debug group of the MTLCommandBuffer, and not while GPU counter
++// samples are taken: these reach across the MTLCommandBuffer they started in.
++void MVKCommandEncoder::commitEncodedWork() {
++	if ( !_pEncodingContext->submission || _pEncodingContext->getRenderPass() || _pEncodingContext->debugGroupDepth ||
++		_stageCountersMTLFence || !_timestampStageCounterQueries.empty() ) { return; }
++
++	if (id<MTLCommandBuffer> mtlCmdBuff = _pEncodingContext->submission->commitEncodedWork()) {
++		_mtlCmdBuffer = mtlCmdBuff;        // not retained
++		_cmdBuffer->setMetalObjectLabel(_mtlCmdBuffer, _cmdBuffer->_debugName);
++	}
++}
++
+ void MVKCommandEncoder::endEncoding() {
+ 	endCurrentMetalEncoding();
+ 	finishQueries();
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+index 534a414..7e1f7a7 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.h
+@@ -1046,6 +1046,9 @@ public:
+ 	id<MTLFence> getBarrierStageFence(id<MTLCommandBuffer> mtlCommandBuffer, MVKBarrierStage stage);
+ 
+ 	/** Returns a Metal fence by its stage and slot index. */
++	/** Counts the MTLCommandBuffers of queue submissions that are committed and not completed yet. */
++	std::atomic<uint32_t>& getMTLCommandBuffersInFlight() { return _mtlCommandBuffersInFlight; }
++
+ 	id<MTLFence> getFence(MVKBarrierStage stage, int index) {
+ 		return _barrierFences[stage][index];
+ 	}
+@@ -1091,6 +1094,9 @@ protected:
+ 	VkPhysicalDevice##structName##Features##extnSfx _enabled##structName##Features;
+ #include "MVKDeviceFeatureStructs.def"
+ 
++	// UCMR (changed from MoltenVK 1.4.2, tools/moltenvk/commit-while-encoding.patch): MTLCommandBuffers of
++	// queue submissions that are committed and not completed yet.
++	std::atomic<uint32_t> _mtlCommandBuffersInFlight{0};
+ 	id<MTLFence> _barrierFences[kMVKBarrierStageCount][kMVKBarrierFenceCount];
+ 
+ 	MVKPerformanceStatistics _performanceStats;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
+index b18549c..8c4a172 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.h
+@@ -245,6 +245,13 @@ typedef struct MVKCommandBufferSubmitInfo {
+ class MVKQueueCommandBufferSubmission : public MVKQueueSubmission {
+ 
+ public:
++	/**
++	 * UCMR (changed from MoltenVK 1.4.2, tools/moltenvk/commit-while-encoding.patch): commits what is
++	 * encoded so far if encoding has taken a while and the GPU is about to run out of work, and returns
++	 * the MTLCommandBuffer that encoding continues in. Returns nil if encoding continues as before.
++	 */
++	id<MTLCommandBuffer> commitEncodedWork();
++
+ 	VkResult execute() override;
+ 
+ 	MVKQueueCommandBufferSubmission(MVKQueue* queue, 
+@@ -269,6 +276,7 @@ protected:
+ 	virtual void submitCommandBuffers() {}
+ 
+ 	MVKCommandEncodingContext _encodingContext;
++	uint64_t _encodingStartTime = 0;
+ 	MVKSmallVector<MVKSemaphoreSubmitInfo> _signalSemaphores;
+ 	MVKFence* _fence = nullptr;
+ 	id<MTLCommandBuffer> _activeMTLCommandBuffer = nil;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index dec4b45..cc12213 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -463,6 +463,9 @@
+ 
+ VkResult MVKQueueCommandBufferSubmission::execute() {
+ 
++	_encodingContext.submission = this;
++	_encodingStartTime = mvkGetTimestamp();
++
+ 	_queue->_submissionCaptureScope->beginScope();
+ 
+ 	// If using encoded semaphore waiting, do so now.
+@@ -506,6 +509,24 @@
+ 	[_activeMTLCommandBuffer enqueue];
+ }
+ 
++// UCMR (changed from MoltenVK 1.4.2, tools/moltenvk/commit-while-encoding.patch).
++// Metal starts a MTLCommandBuffer only once it is committed. The commands of one submission are encoded
++// into one MTLCommandBuffer, which can take milliseconds. If the GPU finishes its earlier work in that time,
++// it waits although most of its next work is encoded already. Committing that part at a place where no
++// Metal encoder is open lets the GPU start on it while the rest is encoded. The parts run in the order
++// they were enqueued in, and the MTLFences that stand for pipeline barriers reach across them.
++id<MTLCommandBuffer> MVKQueueCommandBufferSubmission::commitEncodedWork() {
++	static constexpr double kMinEncodingMilliseconds = 0.2;	// A commit costs time of its own
++	static constexpr uint32_t kMaxInFlight = 1;				// Completion is reported a little late, so do not wait for zero
++
++	if (_device->getMTLCommandBuffersInFlight().load(std::memory_order_relaxed) > kMaxInFlight) { return nil; }
++	if (mvkGetElapsedMilliseconds(_encodingStartTime) < kMinEncodingMilliseconds) { return nil; }
++
++	commitActiveMTLCommandBuffer();
++	_encodingStartTime = mvkGetTimestamp();
++	return getActiveMTLCommandBuffer();
++}
++
+ // Commits and releases the currently active MTLCommandBuffer, optionally signalling
+ // when the MTLCommandBuffer is done. The first time this is called, it will wait on
+ // any semaphores. We have delayed signalling the semaphores as long as possible to
+@@ -545,8 +566,10 @@
+ 	id<MTLCommandBuffer> mtlCmdBuff = signalCompletion ? getActiveMTLCommandBuffer() : _activeMTLCommandBuffer;
+ 	_activeMTLCommandBuffer = nil;
+ 
++	if (mtlCmdBuff) { _device->getMTLCommandBuffersInFlight()++; }
+ 	uint64_t startTime = getPerformanceTimestamp();
+ 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) {
++		_device->getMTLCommandBuffersInFlight()--;
+ 		addPerformanceInterval(getPerformanceStats().queue.mtlCommandBufferExecution, startTime);
+ 		if (signalCompletion) { this->finish(); }	// Must be the last thing the completetion callback does.
+ 	}];
