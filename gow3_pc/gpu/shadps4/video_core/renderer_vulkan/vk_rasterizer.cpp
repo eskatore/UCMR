@@ -7120,6 +7120,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                                                                 bound_buffers.back().size, desc.is_written);
                     }
                     needs_barrier |= hazard;
+                    if (desc.is_written && !compute_stage &&
+                        stage.hw_stage != Shader::HwStage::Fragment) {
+                        needs_barrier |= runtime.VertexShaderWrites(hazard);
+                    }
                     if (reads_new_cloth && !desc.is_written) {
                         NoteClothRead(stage.pgm_hash, buffer_index, vsharp.base_address, size,
                                       bound_buffers.back().size, needs_barrier, runtime.AccessEpoch());
@@ -7268,10 +7272,21 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                      set_slot);
 }
 
+/// The stages that use an image bound to a shader of this stage. Pixel and compute shaders name every
+/// stage but the vertex one, so one barrier serves both.
+static vk::PipelineStageFlags2 ImageStages(const Shader::Info& stage) {
+    const bool no_vertex = stage.hw_stage == Shader::HwStage::Fragment ||
+                           stage.hw_stage == Shader::HwStage::Compute;
+    return no_vertex && !Gow3Toggle::Disabled(Gow3Toggle::VertexWaitsOnlyForData)
+               ? VideoCore::Image::StagesWithoutVertex
+               : vk::PipelineStageFlags2(vk::PipelineStageFlagBits2::eAllCommands);
+}
+
 void Rasterizer::BindTexturesFull(const Shader::Info& stage, const PreparedStage* prepared,
                                   Shader::Backend::Bindings& binding, u32& write_index,
                                   bool& barrier, bool on_helper, const u32 first_image_idx,
                                   TextureSet* set_slot) {
+    const auto image_stages = ImageStages(stage);
     image_bindings.clear();
     image_binding_entries.clear();
     image_desc_overflow.clear();
@@ -7536,7 +7551,7 @@ void Rasterizer::BindTexturesFull(const Shader::Info& stage, const PreparedStage
             if (binding_proxy_ok[binding_index] && !is_storage && !binding.force_general &&
                 !binding.is_target &&
                 !(upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
-                if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info)) {
+                if (const auto proxy = scene_targets->SampleProxy(image, desc.view_info, image_stages)) {
                     image.usage.texture = 1u;
                     image_infos.emplace_back(VK_NULL_HANDLE, proxy->view, proxy->layout);
                     if (set_ok && binding_index < resolved.size()) {
@@ -7568,7 +7583,7 @@ void Rasterizer::BindTexturesFull(const Shader::Info& stage, const PreparedStage
             } else {
                 if (is_storage) {
                     barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                        &image, vk::ImageLayout::eGeneral, image_stages,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
                         desc.view_info.range);
                 } else if (// GOW3_DEPTH_READ_SHARED (DepthReadShared): only a depth-aspect view of
@@ -7590,8 +7605,8 @@ void Rasterizer::BindTexturesFull(const Shader::Info& stage, const PreparedStage
                                                 ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                                 : vk::ImageLayout::eShaderReadOnlyOptimal;
                     barrier |= runtime.Transit(
-                        &image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                        vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
+                        &image, new_layout, image_stages, vk::AccessFlagBits2::eShaderRead,
+                        desc.view_info.range);
                 }
             }
             image.usage.storage |= is_storage;
@@ -7759,6 +7774,8 @@ bool Rasterizer::SameBeginSignature(const GraphicsPipeline* pipeline,
 
 bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                                      u32 first_image_idx, bool& barrier, TextureSet*& slot) {
+    const auto image_stages = ImageStages(stage);
+    const bool vertex_reads(image_stages & vk::PipelineStageFlagBits2::eAllCommands);
     const u32 count = static_cast<u32>(stage.images.size());
     if (!prepared || count == 0 || count > TextureSet::MaxImages ||
         Gow3Toggle::Disabled(Gow3Toggle::TextureSetMemo) || FrameCapture::Active()) {
@@ -7836,7 +7853,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         image.usage.texture = 1u;
         if (entry.proxy) {
             image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
-                                     scene_targets->PrepareSample(image, entry.range.base.level));
+                                     scene_targets->PrepareSample(image, entry.range.base.level,
+                                                                  image_stages));
             ++proxy_samples;
             continue;
         }
@@ -7856,20 +7874,22 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         // a proxy, and the bind helper is not running (BindResources joins it before it gets here,
         // and the helper itself does not come here).
         auto& state = image.backing->state;
+        const bool vertex_waited(state.pl_stage & vk::PipelineStageFlagBits2::eAllCommands);
         const bool readable = trims && state.layout == new_layout && !image.scene_proxy &&
+                              (vertex_waited || !vertex_reads) &&
                               image.backing->subresource_states.empty() &&
                               entry.range.base == VideoCore::SubresourceBase{} &&
                               entry.range.extent == image.info.resources;
         Gow3Ab::Count(readable ? Gow3Ab::images_readable : Gow3Ab::images_transited);
         if (readable && !Gow3Ab::CheckNow()) {
             state.access_mask |= vk::AccessFlagBits2::eShaderRead;
-            state.pl_stage |= vk::PipelineStageFlagBits2::eAllCommands;
+            state.pl_stage |= image_stages;
             image_infos.emplace_back(VK_NULL_HANDLE, entry.view, new_layout);
             continue;
         }
         const bool transited =
-            runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                            vk::AccessFlagBits2::eShaderRead, entry.range);
+            runtime.Transit(&image, new_layout, image_stages, vk::AccessFlagBits2::eShaderRead,
+                            entry.range);
         if (readable) {
             Gow3Ab::Checked(!transited && state.layout == new_layout);
         }

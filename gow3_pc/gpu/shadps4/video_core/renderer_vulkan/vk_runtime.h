@@ -135,6 +135,18 @@ public:
     }
 
     void FlushBarriers();
+
+    /// A vertex shader is about to write a buffer (`accessed`: used since the last barrier). Barriers
+    /// after mere reads leave the vertex stage out, so this writer makes up for them: true when the
+    /// caller has to flush a barrier, which then covers everything before it.
+    [[nodiscard]] bool VertexShaderWrites(bool accessed) {
+        if (accessed || vertex_passed_reads) {
+            memory_barrier.srcStageMask |= vk::PipelineStageFlagBits2::eAllCommands;
+            return true;
+        }
+        return false;
+    }
+
     /// gow3 12 Dec 2026: FlushBarriers() in front of a compute dispatch. A barrier that only makes
     /// compute shader writes visible, with a dispatch recorded right before this one, is handed
     /// to the scheduler to hold where it allows that (Scheduler::CanHoldComputeBarrier).
@@ -178,6 +190,10 @@ private:
     FreeExtents free_extents;
     VideoCore::Image::Barriers image_barriers;
     vk::MemoryBarrier2 memory_barrier{};
+    /// Stages that only read tracked buffers since the last barrier: later writers wait for them.
+    vk::PipelineStageFlags2 read_stages{};
+    /// A barrier let the vertex stage pass earlier reads (VertexShaderWrites).
+    bool vertex_passed_reads = false;
     // gow3: ranges inserted into barrier_tracker since its last Clear(); re-inserting a
     // contained range is a no-op, and draws re-bind the same ranges constantly.
     struct AccessMemo {

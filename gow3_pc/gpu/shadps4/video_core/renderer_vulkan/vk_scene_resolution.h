@@ -48,13 +48,15 @@ public:
     /// native image is current). Transitions only after other use (attachment, copy).
     /// Mipmapped targets have one proxy per level: views of one level only.
     std::optional<Target> SampleProxy(const VideoCore::Image& image,
-                                      const VideoCore::ImageViewInfo& info);
+                                      const VideoCore::ImageViewInfo& info,
+                                      vk::PipelineStageFlags2 stages);
     /// Whether SampleProxy would return the proxy of `image` for these levels.
     [[nodiscard]] bool ProxyCurrent(const VideoCore::Image& image, u32 level = 0,
                                     u32 levels = 1) const;
     /// SampleProxy for a view obtained before (valid while Generation() is unchanged): the
     /// layout to sample it in.
-    vk::ImageLayout PrepareSample(const VideoCore::Image& image, u32 level = 0);
+    vk::ImageLayout PrepareSample(const VideoCore::Image& image, u32 level,
+                                  vk::PipelineStageFlags2 stages);
     /// Changes when proxies and their views are destroyed (SetSize).
     [[nodiscard]] u64 Generation() const noexcept {
         return generation;
@@ -73,6 +75,7 @@ private:
         VideoCore::UniqueImage image;
         std::vector<std::pair<VideoCore::ImageViewInfo, vk::UniqueImageView>> views;
         vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+        bool vertex_waited = false; ///< vertex shaders waited for the last write as well
         SceneResolution::Coherence state;
     };
     static constexpr u64 Key(u64 uid, u32 level) {

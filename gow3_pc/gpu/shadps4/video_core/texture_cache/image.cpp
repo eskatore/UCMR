@@ -680,12 +680,21 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     // gow3 25 Dec 2026: a read in one of these layouts records no barrier when the image is in it already, so the
     // barrier that brings it there covers every kind of reader: all shaders, and the depth test for a depth image.
     if (IsReadOnlyLayout(dst_layout)) {
-        dst_stage |= vk::PipelineStageFlagBits2::eAllCommands;
+        dst_stage = Gow3Toggle::Disabled(Gow3Toggle::VertexWaitsOnlyForData) ||
+                            (dst_stage & ~StagesWithoutVertex)
+                        ? vk::PipelineStageFlags2(vk::PipelineStageFlagBits2::eAllCommands)
+                        : StagesWithoutVertex;
         dst_mask |= vk::AccessFlagBits2::eShaderRead;
         if (dst_layout != vk::ImageLayout::eShaderReadOnlyOptimal) {
             dst_mask |= vk::AccessFlagBits2::eDepthStencilAttachmentRead;
         }
     }
+    // The first vertex shader that reads such an image makes the vertex stage wait as well.
+    const auto covered = [&](const State& state) {
+        return state.layout == dst_layout && IsReadOnlyLayout(dst_layout) &&
+               (!(dst_stage & vk::PipelineStageFlagBits2::eAllCommands) ||
+                (state.pl_stage & vk::PipelineStageFlagBits2::eAllCommands));
+    };
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
 
@@ -732,7 +741,7 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                 const auto subres_idx = mip * info.resources.layers + layer;
                 ASSERT(subres_idx < subresource_states.size());
                 auto& state = subresource_states[subres_idx];
-                if (state.layout == dst_layout && IsReadOnlyLayout(dst_layout)) {
+                if (covered(state)) {
                     state.access_mask |= dst_mask;
                     state.pl_stage |= dst_stage;
                     continue;
@@ -742,7 +751,8 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                                              vk::AccessFlagBits2::eShaderWrite |
                                              vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
-                if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
+                if (state.layout != dst_layout || state.access_mask != dst_mask || is_write ||
+                    IsReadOnlyLayout(dst_layout)) {
                     barriers.emplace_back(vk::ImageMemoryBarrier2{
                         .srcStageMask = state.pl_stage,
                         .srcAccessMask = state.access_mask,
@@ -772,7 +782,7 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
             subresource_states.clear();
         }
     } else { // Full resource transition
-        if (last_state.layout == dst_layout && IsReadOnlyLayout(dst_layout)) {
+        if (covered(last_state)) {
             last_state.access_mask |= dst_mask;
             last_state.pl_stage |= dst_stage;
             return;
@@ -781,7 +791,8 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                                      vk::AccessFlagBits2::eShaderWrite |
                                      vk::AccessFlagBits2::eMemoryWrite;
         const bool is_write = static_cast<bool>(last_state.access_mask & write_flags);
-        if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write) {
+        if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write &&
+            !IsReadOnlyLayout(dst_layout)) {
             return;
         }
 

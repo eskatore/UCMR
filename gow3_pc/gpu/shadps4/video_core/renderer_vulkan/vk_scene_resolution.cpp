@@ -147,6 +147,7 @@ void SceneTargets::Transition(Entry& e, vk::ImageAspectFlags aspect, vk::ImageLa
         cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
     });
     e.layout = layout;
+    e.vertex_waited = bool(stages & vk::PipelineStageFlagBits2::eAllCommands);
 }
 void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     copying = true;
@@ -456,26 +457,25 @@ bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 le
     const auto it = entries.find(Key(image.image_uid, level));
     return it != entries.end() && it->second->state.valid;
 }
-vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 level) {
+vk::ImageLayout SceneTargets::PrepareSample(const VideoCore::Image& image, u32 level,
+                                            vk::PipelineStageFlags2 stages) {
     auto& e = *entries.find(Key(image.image_uid, level))->second;
     constexpr auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
-    if (e.layout != layout) {
-        Transition(e, image.aspect_mask, layout,
-                   vk::PipelineStageFlagBits2::eVertexShader |
-                       vk::PipelineStageFlagBits2::eFragmentShader |
-                       vk::PipelineStageFlagBits2::eComputeShader,
-                   vk::AccessFlagBits2::eShaderSampledRead);
+    const bool vertex(stages & vk::PipelineStageFlagBits2::eAllCommands);
+    if (e.layout != layout || (vertex && !e.vertex_waited)) {
+        Transition(e, image.aspect_mask, layout, stages, vk::AccessFlagBits2::eShaderSampledRead);
     }
     return layout;
 }
 std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
-    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info) {
+    const VideoCore::Image& image, const VideoCore::ImageViewInfo& info,
+    vk::PipelineStageFlags2 stages) {
     const u32 level = info.range.base.level;
     if (!ProxyCurrent(image, level, info.range.extent.levels)) {
         return std::nullopt;
     }
     auto& e = *entries.find(Key(image.image_uid, level))->second;
-    const auto layout = PrepareSample(image, level);
+    const auto layout = PrepareSample(image, level, stages);
     return Target{e.image, View(e, image, info), layout, e.image.image_ci.usage};
 }
 SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id,

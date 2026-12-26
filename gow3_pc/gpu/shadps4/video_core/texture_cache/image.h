@@ -129,6 +129,16 @@ struct Image {
 
     ImageView& FindView(const ImageViewInfo& view_info, bool ensure_guest_samples = true);
 
+    /// Every stage that can read an image except the ones before rasterization. Few images are read
+    /// by a vertex shader, and a barrier that names it keeps the vertex work of the passes behind it
+    /// from starting while the pixels before it are drawn.
+    static constexpr vk::PipelineStageFlags2 StagesWithoutVertex =
+        vk::PipelineStageFlagBits2::eFragmentShader |
+        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+        vk::PipelineStageFlagBits2::eLateFragmentTests |
+        vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+        vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer;
+
     using Barriers = boost::container::small_vector<vk::ImageMemoryBarrier2, 32>;
     void GetBarriers(Barriers& out_barriers, vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                      vk::PipelineStageFlags2 dst_stage,

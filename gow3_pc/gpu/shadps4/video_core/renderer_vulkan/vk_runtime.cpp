@@ -1056,8 +1056,13 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         insert(Access::Read);
     }
 
-    if (!memory_barrier.srcStageMask) {
+    if (!memory_barrier.srcStageMask && !read_stages) {
         first_access_serial = scheduler.RecordSerial(); // FlushBarriersForDispatch()
+    }
+    if (!(src_access & WRITE_MASK) &&
+        !Gow3Toggle::Disabled(Gow3Toggle::VertexWaitsOnlyForData)) {
+        read_stages |= src_stage;
+        return;
     }
     memory_barrier.srcStageMask |= src_stage;
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
@@ -1103,10 +1108,25 @@ void Runtime::FlushBarriers() {
     BeforeImageAccess();
     vk::DependencyInfo dep_info{};
 
+    // What was only read holds up later writers alone. Vertex shaders are not among them: a draw
+    // whose vertex shader writes a buffer calls VertexShaderWrites().
+    std::array<vk::MemoryBarrier2, 2> memory;
+    u32 num_memory = 0;
     if (memory_barrier.srcStageMask) {
-        dep_info.pMemoryBarriers = &memory_barrier;
-        dep_info.memoryBarrierCount = 1U;
+        memory[num_memory++] = memory_barrier;
+        if (memory_barrier.srcStageMask & vk::PipelineStageFlagBits2::eAllCommands) {
+            vertex_passed_reads = false;
+            read_stages = {};
+        }
     }
+    if (read_stages & ~memory_barrier.srcStageMask) {
+        memory[num_memory++] = vk::MemoryBarrier2{
+            .srcStageMask = read_stages,
+            .dstStageMask = VideoCore::Image::StagesWithoutVertex,
+        };
+        vertex_passed_reads = true;
+    }
+    dep_info.memoryBarrierCount = num_memory;
     if (!image_barriers.empty()) {
         dep_info.pImageMemoryBarriers = image_barriers.data();
         dep_info.imageMemoryBarrierCount = static_cast<u32>(image_barriers.size());
@@ -1120,18 +1140,19 @@ void Runtime::FlushBarriers() {
     }
 
     scheduler.EndRendering();
-    scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
+    scheduler.Record([memory, num_memory,
                       images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
                           image_barriers.data(), image_barriers.size()))](vk::CommandBuffer cmdbuf) {
         const vk::DependencyInfo info = {
-            .memoryBarrierCount = has_memory ? 1U : 0U,
-            .pMemoryBarriers = has_memory ? &memory : nullptr,
+            .memoryBarrierCount = num_memory,
+            .pMemoryBarriers = memory.data(),
             .imageMemoryBarrierCount = static_cast<u32>(images.size()),
             .pImageMemoryBarriers = images.data(),
         };
         cmdbuf.pipelineBarrier2(info);
     });
 
+    read_stages = {};
     memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
 
@@ -1146,7 +1167,7 @@ void Runtime::FlushBarriers() {
 void Runtime::FlushBarriersForDispatch() {
     BeforeImageAccess();
     if (!image_barriers.empty() ||
-        memory_barrier.srcStageMask != vk::PipelineStageFlagBits2::eComputeShader ||
+        (memory_barrier.srcStageMask | read_stages) != vk::PipelineStageFlagBits2::eComputeShader ||
         !scheduler.CanHoldComputeBarrier(first_access_serial)) {
         FlushBarriers();
         return;
@@ -1156,6 +1177,8 @@ void Runtime::FlushBarriersForDispatch() {
     }
     // Everything recorded later finds this barrier in front of it, except the dispatches that
     // follow directly: the accesses up to here are settled, as after FlushBarriers().
+    memory_barrier.srcStageMask |= read_stages;
+    read_stages = {};
     scheduler.HoldComputeBarrier(memory_barrier);
     memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;

@@ -74,6 +74,9 @@ enum : std::uint64_t {
     /// vk_ring_reuse.h).
     ConstantRingReuse = 1ull << 56,
     SceneMipBias = 1ull << 57, ///< negative LOD bias of G-buffer samplers at reduced scene sizes
+    /// On by default (bit set: off): vertex work waits for earlier pixel work only when it reads or
+    /// overwrites its results (Runtime::FlushBarriers, Image::GetBarriers).
+    VertexWaitsOnlyForData = 1ull << 58,
     /// One upscaler frame start per frame (Uncharted draws twice into its display buffer).
     OneFrameStart = 1ull << 59,
     /// Upscaler jitter for the full-screen passes in GOW3_JITTER_PS (the sun shadow pass).
